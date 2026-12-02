@@ -1,4 +1,4 @@
-import aiohttp, asyncio, datetime, html, os, random, re, secrets, sqlite3, time
+import aiohttp, asyncio, datetime, html, json, os, random, re, secrets, sqlite3, time
 from collections import Counter
 from zoneinfo import ZoneInfo
 from aiogram import Bot, Dispatcher, BaseMiddleware, types, F
@@ -29,21 +29,31 @@ MAX_DEFER_DAYS = 7      # максимум дней, которые можно �
 MAFIA_MIN, MAFIA_MAX = 5, 15
 MAFIA_NIGHT_SEC, MAFIA_DAY_SEC, MAFIA_VOTE_SEC = 60, 90, 45
 MAFIA_REWARD_WIN, MAFIA_REWARD_LOSE = 150, 30
-# Игры
-HANG_LIVES, HANG_REWARD_LETTER, HANG_REWARD_WIN, HANG_EXPIRE_MIN = 7, 5, 50, 15
-CROC_SEC, CROC_REWARD, CROC_HOST_REWARD, CROC_REROLLS = 180, 60, 25, 2
-QUIZ_ROUNDS_DEFAULT, QUIZ_ROUNDS_MAX, QUIZ_SEC, QUIZ_REWARD = 5, 10, 20, 25
-BUNKER_MIN, BUNKER_MAX = 4, 12
-BUNKER_OPEN_SEC, BUNKER_DISCUSS_SEC, BUNKER_VOTE_SEC = 60, 90, 45
-BUNKER_REWARD_WIN, BUNKER_REWARD_LOSE = 120, 20
-# Работа и ДР
-WORK_COOLDOWN_MIN = 30
-BDAY_HOUR, BDAY_GIFT = 9, 200      # во сколько (МСК) поздравляем и сколько логсов дарим
 # Подкаты
 PICKUP_EVERY, PICKUP_CHANCE = 75, 0.85
+
+# Сообщения / посты
+MSG_NORM_WEEK = 100      # норма сообщений в неделю (учитывается на чистке и в профиле)
+POST_MIN_LEN = 0         # минимальная длина поста для «+пост» участником (0 — без ограничений)
+# личные рпд / работа / кредиты / отношения
+RPD_MAX = 50         # лимит личных рпд на игрока
+WORK_COOLDOWN_MIN = 60   # пауза между сменами
+CREDIT_START, CREDIT_MIN, CREDIT_MAX = 600, 300, 850   # кредитный рейтинг: старт / дно / потолок
+CREDIT_RATE, CREDIT_DAYS = 0.15, 7                      # процент по кредиту и срок возврата (дни)
+CREDIT_PENALTY = 0.05                                   # штраф за каждые сутки просрочки (доля долга)
+BANKRUPT_DAYS = 30                                      # сколько дней банкроту закрыты кредиты
+BOND_MAX = 1000          # максимум шкалы отношений
+BOT_USERNAME = ""        # заполняется при старте
 MSK = ZoneInfo("Europe/Moscow"); DAY = 86400
 
-bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+class MutedBot(Bot):
+    """В неглавных беседах сетки бот не может говорить: любые исходящие сообщения туда тихо отбрасываются (баны и прочие действия проходят)."""
+    async def __call__(self, method, request_timeout=None):
+        cid = getattr(method, "chat_id", None)
+        if isinstance(cid, int) and type(method).__name__.startswith(("Send", "Copy", "Forward")) and is_silent(cid):
+            return None
+        return await super().__call__(method, request_timeout=request_timeout)
+bot = MutedBot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher(storage=MemoryStorage())
 conn = sqlite3.connect("rp_bot.db"); cur = conn.cursor()
 
@@ -79,21 +89,30 @@ if "joined" not in {r[1] for r in cur.execute("PRAGMA table_info(users)")}:
     cur.execute("ALTER TABLE users ADD COLUMN joined REAL DEFAULT 0")
     cur.execute("UPDATE users SET joined=COALESCE(anketa_deadline-?,0)", (ANKETA_DAYS*DAY,))
 conn.commit()
-# баннер профиля (file_id картинки), работа (кулдаун/счётчик), ДР (когда последний раз поздравляли)
-_cols = {r[1] for r in cur.execute("PRAGMA table_info(users)")}
-for _c, _t in (("banner", "TEXT DEFAULT ''"), ("last_work", "REAL DEFAULT 0"), ("work_count", "INTEGER DEFAULT 0")):
-    if _c not in _cols: cur.execute(f"ALTER TABLE users ADD COLUMN {_c} {_t}")
-cur.executescript("""
-CREATE TABLE IF NOT EXISTS game_stats (chat_id INTEGER,user_id INTEGER,game TEXT,games INTEGER DEFAULT 0,wins INTEGER DEFAULT 0,PRIMARY KEY (chat_id,user_id,game));
-CREATE TABLE IF NOT EXISTS bday_sent (chat_id INTEGER,user_id INTEGER,year INTEGER,PRIMARY KEY (chat_id,user_id,year));
-""")
-conn.commit()
 
 # миграция: старые пары из users.partner_id считаем соролами (брак и сорольство раньше были смешаны)
 for _cid, _a, _b in cur.execute("SELECT chat_id,user_id,partner_id FROM users WHERE partner_id>0").fetchall():
     _x, _y = (_a, _b) if _a < _b else (_b, _a)
     cur.execute("INSERT OR IGNORE INTO rp_sorols(chat_id,user_a,user_b,created) VALUES(?,?,?,?)", (_cid, _x, _y, time.time()))
 cur.execute("UPDATE users SET partner_id=0 WHERE partner_id>0"); conn.commit()
+
+# ---- новые таблицы и поля (сообщения, личные рпд, кредиты, отношения, анкеты, хештеги) ----
+cur.executescript("""
+CREATE TABLE IF NOT EXISTS msg_stats (chat_id INTEGER,user_id INTEGER,day TEXT,cnt INTEGER DEFAULT 0,PRIMARY KEY (chat_id,user_id,day));
+CREATE TABLE IF NOT EXISTS vips (chat_id INTEGER,user_id INTEGER,until REAL DEFAULT 0,PRIMARY KEY (chat_id,user_id));
+CREATE TABLE IF NOT EXISTS custom_rpd (id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,user_id INTEGER,name TEXT,emoji TEXT,text TEXT);
+CREATE TABLE IF NOT EXISTS loans (id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,user_id INTEGER,principal INTEGER,debt INTEGER,taken REAL,due REAL,last_penalty REAL DEFAULT 0,status TEXT DEFAULT 'active');
+CREATE TABLE IF NOT EXISTS bonds (chat_id INTEGER,user_a INTEGER,user_b INTEGER,points INTEGER DEFAULT 0,day TEXT DEFAULT '',day_gain INTEGER DEFAULT 0,PRIMARY KEY (chat_id,user_a,user_b));
+CREATE TABLE IF NOT EXISTS anketas (id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,user_id INTEGER,fio TEXT,age TEXT,charac TEXT,role TEXT,bio TEXT,head TEXT,hashtag TEXT,username TEXT,photos TEXT DEFAULT '[]',status TEXT DEFAULT 'pending',url TEXT DEFAULT '',created REAL);
+CREATE TABLE IF NOT EXISTS hashtags (chat_id INTEGER,tag TEXT,user_id INTEGER,anketa_id INTEGER,PRIMARY KEY (chat_id,tag));
+CREATE TABLE IF NOT EXISTS counted_posts (chat_id INTEGER,message_id INTEGER,PRIMARY KEY (chat_id,message_id));
+CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY,v TEXT);
+""")
+_cols = {r[1] for r in cur.execute("PRAGMA table_info(users)")}
+for _c, _d in (("credit_score", f"INTEGER DEFAULT {CREDIT_START}"), ("bankrupt_until", "REAL DEFAULT 0"),
+               ("job", "TEXT DEFAULT ''"), ("last_work", "REAL DEFAULT 0")):
+    if _c not in _cols: cur.execute(f"ALTER TABLE users ADD COLUMN {_c} {_d}")
+conn.commit()
 
 QUOTES = [
  "Я мог бы изменить твою жизнь. Но мне лень. Живи как есть.",
@@ -485,17 +504,23 @@ def reply_target(m):
     r = m.reply_to_message
     return r.from_user if r and r.from_user and not r.from_user.is_bot else None
 
-def pick_target(m, args):
+def _skip_me(name): return bool(BOT_USERNAME) and name.lower() == BOT_USERNAME.lower()
+
+def pick_target(m, args, lead_only=False):
     """Цель команды: упоминание без @ (text_mention) → «@ник» из базы → автор реплая.
+    lead_only: при реплае «@ник» считается целью, только если стоит в начале аргументов (иначе это часть текста).
     Возвращает (uid, имя, остаток текста). uid=None — цели нет, uid=0 — «@ник» не найден в базе."""
     args = (args or "").strip()
     for e in (m.entities or []):
         if e.type == "text_mention" and e.user and not e.user.is_bot:
             try: frag = e.extract_from(m.text or "")
             except Exception: frag = ""
+            pos = args.find(frag) if frag else -1
+            if lead_only and reply_target(m) and pos > 0 and args[:pos].strip(): continue
             ensure_user(m.chat.id, e.user)
             return e.user.id, e.user.full_name, (args.replace(frag, "", 1).strip() if frag else args)
-    mm = re.search(r"@([A-Za-z0-9_]{3,32})", args)
+    mm = next((x for x in re.finditer(r"@([A-Za-z0-9_]{3,32})", args) if not _skip_me(x.group(1))), None)
+    if mm and lead_only and reply_target(m) and args[:mm.start()].strip(): mm = None
     if mm:
         rest = (args[:mm.start()] + " " + args[mm.end():]).strip()
         cur.execute("SELECT user_id,tg_name FROM users WHERE chat_id=? AND username=?", (m.chat.id, mm.group(1).lower())); r = cur.fetchone()
@@ -503,7 +528,112 @@ def pick_target(m, args):
     t = reply_target(m)
     if t: ensure_user(m.chat.id, t); return t.id, t.full_name, args
     return None, None, args
+
+def pick_targets(m, args):
+    """Все цели из текста по порядку (text_mention, @ник, числовой ID): [(uid, имя)]. uid=0 — @ник не найден в базе."""
+    s = (args or "").strip(); found = []
+    for e in (m.entities or []):
+        if e.type == "text_mention" and e.user and not e.user.is_bot:
+            try: frag = e.extract_from(m.text or "")
+            except Exception: frag = ""
+            pos = s.find(frag) if frag else -1
+            if pos >= 0:
+                ensure_user(m.chat.id, e.user); found.append((pos, e.user.id, e.user.full_name))
+                s = s[:pos] + " " * len(frag) + s[pos + len(frag):]
+    for mm in re.finditer(r"@([A-Za-z0-9_]{3,32})|(?<![\w@])(\d{6,})(?!\w)", s):
+        if mm.group(1):
+            if _skip_me(mm.group(1)): continue
+            cur.execute("SELECT user_id,tg_name FROM users WHERE chat_id=? AND username=?", (m.chat.id, mm.group(1).lower())); r = cur.fetchone()
+            found.append((mm.start(), r[0], r[1]) if r else (mm.start(), 0, mm.group(0)))
+        else:
+            uid = int(mm.group(2)); cur.execute("SELECT tg_name FROM users WHERE chat_id=? AND user_id=?", (m.chat.id, uid)); r = cur.fetchone()
+            found.append((mm.start(), uid, r[0] if r else str(uid)))
+    found.sort(key=lambda x: x[0]); out = []; seen = set()
+    for _, uid, nm in found:
+        key = uid or nm
+        if key in seen: continue
+        seen.add(key); out.append((uid, nm))
+    return out
+
 UNKNOWN_AT = "🪽 Не знаю такого в этом чате. Пусть хоть раз напишет сюда или ответь на его сообщение."
+
+NO_TARGET = "🪽 Ответом на сообщение, @юзернеймом или по ID."
+async def resolve(m, args, lead_only=True):
+    """Цель: text_mention → @юзернейм → автор реплая → числовой ID. -> (uid, имя, остаток) или None (ответ уже отправлен)."""
+    uid, name, rest = pick_target(m, args, lead_only)
+    if uid == 0: await m.reply(UNKNOWN_AT); return None
+    if uid is None:
+        first, _, tail = (args or "").strip().partition(" ")
+        if first.isdigit() and len(first) >= 6:
+            uid = int(first); cur.execute("SELECT tg_name FROM users WHERE chat_id=? AND user_id=?", (m.chat.id, uid)); r = cur.fetchone()
+            return uid, (r[0] if r else str(uid)), tail.strip()
+        await m.reply(NO_TARGET); return None
+    return uid, name, rest
+async def target_or_self(m, rest):
+    """Как resolve, но без цели берёт самого автора команды."""
+    uid, name, r = pick_target(m, rest, True)
+    if uid == 0: await m.reply(UNKNOWN_AT); return None
+    if uid is None:
+        first, _, tail = (rest or "").strip().partition(" ")
+        if first.isdigit() and len(first) >= 6:
+            uid = int(first); cur.execute("SELECT tg_name FROM users WHERE chat_id=? AND user_id=?", (m.chat.id, uid)); rr = cur.fetchone()
+            return uid, (rr[0] if rr else str(uid)), tail.strip()
+        ensure_user(m.chat.id, m.from_user); return m.from_user.id, m.from_user.full_name, (rest or "").strip()
+    return uid, name, r
+
+def fmt_n(n): return f"{int(n):,}".replace(",", " ")
+def rp_name_id(cid, uid, fallback=""):
+    cur.execute("SELECT rp_nick,tg_name FROM users WHERE chat_id=? AND user_id=?", (cid, uid)); r = cur.fetchone()
+    nm = (r[0] if r and r[0] else None) or (r[1] if r and r[1] else None) or fallback or str(uid)
+    return f'<a href="tg://user?id={uid}">{esc(nm)}</a>'
+def now_msk(): return datetime.datetime.now(MSK)
+def today_str(): return now_msk().strftime("%Y-%m-%d")
+def week_start_str():
+    n = now_msk(); return (n - datetime.timedelta(days=n.weekday())).strftime("%Y-%m-%d")
+def month_start_str(): return now_msk().strftime("%Y-%m-01")
+def kv_get(k):
+    cur.execute("SELECT v FROM kv WHERE k=?", (k,)); r = cur.fetchone(); return r[0] if r else None
+def kv_set(k, v):
+    cur.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (k, v)); conn.commit()
+# Главная беседа сетки: тут засчитываются хештеги-посты; в остальных беседах сетки бот молчит и умеет только банить
+_main_cache = {"v": 0, "loaded": False}
+def main_chat():
+    if not _main_cache["loaded"]:
+        v = kv_get("grid_main"); _main_cache["v"] = int(v) if v and v.lstrip("-").isdigit() else 0; _main_cache["loaded"] = True
+    return _main_cache["v"]
+def set_main_chat(cid):
+    cid = int(cid)
+    if cid: kv_set("grid_main", str(cid))
+    else: cur.execute("DELETE FROM kv WHERE k='grid_main'"); conn.commit()
+    _main_cache.update(v=cid, loaded=True)
+def is_silent(cid):
+    mc = main_chat()
+    return bool(mc) and cid != mc and cid in globals().get("GRID", ())
+
+def split_text(text, limit=3900):
+    parts, buf = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if buf: parts.append(buf); buf = ""
+            parts.append(line[:limit]); line = line[limit:]
+        if len(buf) + len(line) + 1 > limit: parts.append(buf); buf = ""
+        buf += line + "\n"
+    if buf.strip(): parts.append(buf)
+    return parts
+async def send_chunks(chat_id, text, kb=None):
+    parts = split_text(text); last = None
+    for i, p in enumerate(parts):
+        last = await bot.send_message(chat_id, p.rstrip("\n"), reply_markup=kb if i == len(parts) - 1 else None)
+    return last
+async def ping_admins(chat_id, text, exclude=()):
+    """Сообщение + скрытые упоминания всех админов (пачками по 30)."""
+    ids = await admin_ids(chat_id) or {OWNER_ID}
+    ids = sorted(set(ids) - {bot.id} - set(exclude))
+    hidden = lambda b: "".join(f'<a href="tg://user?id={i}">\u200b</a>' for i in b)
+    batches = [ids[i:i+30] for i in range(0, len(ids), 30)] or [[]]
+    for n, b in enumerate(batches):
+        await bot.send_message(chat_id, (text if n == 0 else "🪽") + hidden(b))
+        if n < len(batches) - 1: await asyncio.sleep(1.5)
 
 def rp_name(chat_id, user):
     """Имя для РП-действий: ник, если задан, иначе имя из Телеграма."""
@@ -538,6 +668,7 @@ class SorolForm(StatesGroup): role=State(); age_gender=State(); post_size=State(
 class RestForm(StatesGroup): role=State(); days=State(); reason=State()
 class ReportForm(StatesGroup): target=State(); reason=State()
 class QuestionForm(StatesGroup): text=State()
+class AnketaForm(StatesGroup): fio=State(); age=State(); character=State(); role=State(); bio=State(); headcanons=State(); hashtag=State(); username=State(); photos=State()
 
 # ---------- Обращение без слэша: «логос статы», «лог мут 1ч», «! топ» ----------
 LOGOS_RE = re.compile(r"^\s*(?:(?:логос|лог)(?![а-яёa-z0-9_])[\s,:;]*|!\s*)(\S*)\s*(.*)$", re.I | re.S)
@@ -547,25 +678,115 @@ KNOWN_CMDS = set("""сорол заявка рест_заявка жалоба �
 рест унрест анкета заметка статы я топ список рпд рп_нет рп_да шёпот шепот репорт сетка глобан глоразбан
 баланс логсы дейли перевод передать казино слоты монетка рулетка кости работа работать достижения наградить
 игра мафия мафия_статы мафия_роли бункер крокодил викторина статья моя_статья факт цитата цитируй гороскоп погода анекдот кто напомни помощь калл
-няшка кьют секси хелп help виселица баннер работы дни_рождения именинники отсрочка взять_отсрочку чистка пост добавить_пост закрыть тег""".split())
-PLUS_RE = re.compile(r"^\s*\+\s*(ньютег|тег|ник|титул)(?![а-яёa-z0-9_])\s*(.*)$", re.I | re.S)   # «+тег …», «+ник …», «+титул …»
+няшка кьют секси отсрочка взять_отсрочку чистка пост добавить_пост закрыть тег стата магазин купить кредит банкротство устроиться уволиться отношения шкала анкеты
+профессии разорвать_сорольство смена список_анкет главная основная главная_беседа игротоп гтоп топигр""".split())
+PLUS_RE = re.compile(r"^\s*([+\-−–])\s*(тег|ник|титул|пост|анкета|рпд)(?![а-яёa-z0-9_])\s*(.*)$", re.I | re.S)   # «+тег …», «+пост», «+рпд …», «-рпд …»
+PLUS_SUB = {("+", "рпд"): "создать", ("-", "рпд"): "удалить"}
+_W = r"(?![а-яёa-z0-9_])\s*"
+PHRASES = [   # многословные команды: (шаблон, команда, подкоманда)
+    (re.compile(r"устроить(?:ся)?\s+на\s+работу" + _W, re.I), "устроиться", ""),
+    (re.compile(r"вернуть\s+кредит" + _W, re.I), "кредит", "вернуть"),
+    (re.compile(r"(?:взять|получить|оформить)\s+кредит" + _W, re.I), "кредит", ""),
+    (re.compile(r"подать\s+на\s+банкротство" + _W, re.I), "банкротство", ""),
+    (re.compile(r"список\s+анкет" + _W, re.I), "анкеты", ""),
+    (re.compile(r"(?:список|мои)\s+рпд" + _W, re.I), "рпд", "список"),
+]
+# Команды, которые работают БЕЗ префикса («топ», «соролы @a @b»). Правило защищает от случайных срабатываний в обычной речи.
+# Теперь ВСЕ команды работают без «/» и без «логос»: «топ», «мут 1ч @ник», «баланс», «профиль»…
+# Защита от срабатывания в обычной речи осталась только у слов, которые часто стоят в начале фраз.
+NP_RULES = {
+    "я": "lone", "кто": "lone", "работа": "lone", "вопрос": "lone", "город": r"\S", "игра": r"(?:$|мафи|бункер|крокодил|викторин)",
+    "пост": r"(?:$|[+\-−–]?\d|@\w)", "список": r"(?:$|анкет)", "помощь": "lone",
+}
+NP_TOKEN = re.compile(r"^\s*([a-zа-яё_]+)(?![a-zа-яё0-9_])[ \t]*(.*)$", re.I | re.S)
+def _has_target(ev, rest):
+    return bool(ev.reply_to_message) or bool(re.search(r"@\w{3,}|(?<!\w)\d{6,}(?!\w)", rest)) or any(e.type == "text_mention" for e in (ev.entities or []))
+def np_ok(rule, ev, rest):
+    rest = (rest or "").strip()
+    if rule == "any": return True
+    if rule == "lone": return not rest
+    if rule == "tgt": return _has_target(ev, rest)
+    if rule == "lone|tgt": return not rest or _has_target(ev, rest)
+    if rule == "num": return bool(re.match(r"\d", rest))
+    if rule == "shop": return shop_find(rest) is not None
+    return bool(re.match(rule, rest, re.I))
+
 class LogosPrefix(BaseMiddleware):
     @staticmethod
-    def _rewrite(event, cmd, rest, rest_pos):
+    def _rewrite(event, cmd, rest, rest_pos, sub=""):
         """Переписывает «логос cmd rest» в «/cmd rest»; сдвигает entities, чтобы упоминания не поехали."""
-        head = f"/{cmd.lower()} "; shift = rest_pos - len(head)
+        head = f"/{cmd.lower()} " + (sub + " " if sub else ""); shift = rest_pos - len(head)
         ents = [e.model_copy(update={"offset": e.offset - shift}) for e in (event.entities or []) if e.offset >= rest_pos]
         return event.model_copy(update={"text": (head + rest).strip(), "entities": ents or None})
+    @classmethod
+    def _phrase(cls, ev, t, pos):
+        for rx, cmd, sub in PHRASES:
+            pm = rx.match(t, pos)
+            if pm: return cls._rewrite(ev, cmd, t[pm.end():], pm.end(), sub)
+        return None
+    @classmethod
+    def _rpd(cls, ev, t, pos):
+        """«поцеловать @ник», «показать язык» (личная рпд) — без слова «рпд». Базовым нужна цель, чтобы не срабатывать на обычную речь."""
+        if not ev.from_user: return None
+        body = t[pos:].strip()
+        if not body: return None
+        act = find_action(ev.chat.id, ev.from_user.id, body)
+        if not act: return None
+        kind, _, _, text, rest = act
+        has_t = _has_target(ev, rest)
+        if (kind == "b" or "%target%" in text) and not has_t: return None
+        return cls._rewrite(ev, "рпд", body, len(t) - len(t.lstrip()) if pos == 0 else pos)
+    @classmethod
+    def _route(cls, ev, t):
+        pm = PLUS_RE.match(t)
+        if pm:
+            sign = "-" if pm.group(1) in "-−–" else "+"; cmd = pm.group(2).lower()
+            if sign == "-" and (sign, cmd) not in PLUS_SUB: return None
+            return cls._rewrite(ev, cmd, pm.group(3), pm.start(3), PLUS_SUB.get((sign, cmd), ""))
+        mm = LOGOS_RE.match(t)
+        if mm:                                            # «логос …», «лог …», «! …»
+            if t.lower().lstrip().startswith(("логос кто я", "лог кто я")): return None
+            ph = cls._phrase(ev, t, mm.start(1))
+            if ph is not None: return ph
+            cmd = mm.group(1).lower()
+            if cmd in KNOWN_CMDS: return cls._rewrite(ev, cmd, mm.group(2), mm.start(2))
+            return cls._rpd(ev, t, mm.start(1))                  # «логос обнять @ник»
+        if len(t.split()) > 12: return None               # длинный текст — это не команда
+        lead = len(t) - len(t.lstrip())
+        ph = cls._phrase(ev, t, lead)
+        if ph is not None: return ph
+        rp = cls._rpd(ev, t, 0)                           # «обнять @ник» — без «рпд»
+        if rp is not None: return rp
+        nm = NP_TOKEN.match(t)
+        if nm:
+            cmd, rest = nm.group(1).lower(), nm.group(2); rule = NP_RULES.get(cmd, "any" if cmd in KNOWN_CMDS else None)   # все команды — без префикса (защита — только у слов из NP_RULES)
+            if rule is not None and np_ok(rule, ev, rest): return cls._rewrite(ev, cmd, rest, nm.start(2))
+        return None
     async def __call__(self, handler, event, data):
         t = event.text
-        if t and event.chat.type != "private":
-            mm = LOGOS_RE.match(t); pm = PLUS_RE.match(t)
-            if mm and mm.group(1).lower() in KNOWN_CMDS and not t.lower().lstrip().startswith("логос кто я"):
-                event = self._rewrite(event, mm.group(1), mm.group(2), mm.start(2))
-            elif pm:
-                event = self._rewrite(event, pm.group(1), pm.group(2), pm.start(2))
+        if t and event.chat.type != "private" and not t.lstrip().startswith("/"):
+            try: new = self._route(event, t)
+            except Exception as e: print(f"LogosPrefix: {e}"); new = None
+            if new is not None: event = new
         return await handler(event, data)
 dp.message.outer_middleware(LogosPrefix())
+
+BAN_ONLY = {"бан", "ban", "разбан", "unban", "глобан", "globalban", "глоразбан", "globalunban"}
+class SilentGrid(BaseMiddleware):
+    """Неглавная беседа сетки: бот ничего не говорит и ни на что не реагирует, кроме банов."""
+    async def __call__(self, handler, event, data):
+        if event.chat.type != "private" and is_silent(event.chat.id):
+            t = (event.text or "").lstrip(); c = ""
+            if t.startswith("/") and t[1:].strip(): c = t[1:].split(None, 1)[0].split("@")[0].lower()
+            if c not in BAN_ONLY:
+                if event.from_user and not event.from_user.is_bot:
+                    try: ensure_user(event.chat.id, event.from_user)     # запоминаем людей — чтобы «бан @ник» находил игрока
+                    except Exception: pass
+                    try: await hashtag_post(event)                       # «#» отсюда засчитывается в главной беседе
+                    except Exception as e: print(f"hashtag_post: {e}")
+                return
+        return await handler(event, data)
+dp.message.outer_middleware(SilentGrid())     # регистрируется ПОСЛЕ LogosPrefix: видит уже переписанную «/команду»
 
 class CmdAlias(BaseMiddleware):
     """aiogram кладёт CommandObject в data['command'], а хендлеры ниже принимают его как `cmd`
@@ -584,13 +805,24 @@ async def cmd_start(m: types.Message, state: FSMContext):
     try:
         if len(a) > 1 and a[1].startswith("sorol_"):
             await state.clear(); await state.update_data(chat_id=int(a[1].split("_", 1)[1])); await state.set_state(SorolForm.role)
-            return await m.answer("🦇 <b>Анкета сорола.</b> (/cancel — отмена)\n\n<b>1. Твоя роль:</b>")
+            return await m.answer("🦇 <b>Анкета сорола.</b> (/cancel — отмена)\n\n<b>1. Желаемая роль сорола:</b>")
         if len(a) > 1 and a[1].startswith("rest_"):
             await state.clear(); await state.update_data(chat_id=int(a[1].split("_", 1)[1])); await state.set_state(RestForm.role)
             return await m.answer("🪽 <b>Заявка на рест.</b> (/cancel — отмена)\n\n<b>1. Роль:</b>")
         if len(a) > 1 and a[1].startswith("report_"):
             await state.clear(); await state.update_data(chat_id=int(a[1].split("_", 1)[1])); await state.set_state(ReportForm.target)
             return await m.answer("🪽 <b>Жалоба.</b> (/cancel — отмена)\n\n<b>1. На кого жалуешься? (ID или @юзернейм)</b>")
+        if len(a) > 1 and a[1].startswith("anketa_"):
+            cid = int(a[1].split("_", 1)[1])
+            try:
+                st = (await bot.get_chat_member(cid, m.from_user.id)).status
+                if st in ("left", "kicked"): return await m.answer("🪽 Не вижу тебя в этом чате.")
+            except Exception: return await m.answer("🪽 Не могу проверить чат. Напиши там хоть раз и попробуй снова.")
+            ensure_user(cid, m.from_user)
+            await state.clear(); await state.update_data(chat_id=cid, photos=[]); await state.set_state(AnketaForm.fio)
+            return await m.answer("📝 <b>Анкета персонажа.</b> (/cancel — отмена)\nОтветь на вопросы по шаблону. В конце анкета уйдёт создателю на одобрение.\n\n<b>1. ФИО:</b>")
+        if len(a) > 1 and a[1].startswith("shop_"):
+            return await shop_dm(m, int(a[1].split("_", 1)[1]))
         if len(a) > 1 and a[1].startswith("q_"):
             await state.clear(); await state.set_state(QuestionForm.text)
             return await m.answer("🦇 <b>Вопрос по сюжету.</b>\nНапиши вопрос — я передам.")
@@ -604,29 +836,29 @@ async def cmd_start(m: types.Message, state: FSMContext):
 async def cmd_cancel(m: types.Message, state: FSMContext):
     await state.clear(); await m.answer("🦇 Отменено.")
 
-# Анкета сорола
+# Анкета сорола: желаемые пол/возраст сорола → желаемый размер постов → критерии к соролу
 @dp.message(SorolForm.role)
-async def s1(m, state): await state.update_data(role=m.text); await state.set_state(SorolForm.age_gender); await m.answer("<b>2. Возраст и пол:</b>")
+async def s1(m, state): await state.update_data(role=m.text); await state.set_state(SorolForm.age_gender); await m.answer("<b>2. Желаемые пол/возраст сорола:</b>")
 @dp.message(SorolForm.age_gender)
 async def s2(m, state):
     await state.update_data(age_gender=m.text); await state.set_state(SorolForm.post_size)
     kb = InlineKeyboardBuilder()
     for x in ("Малострочник", "Среднестрочник", "Многострочник", "Разнострочник"): kb.button(text=x, callback_data=f"ps_{x}")
-    kb.adjust(1); await m.answer("<b>3. Размер постов:</b>", reply_markup=kb.as_markup())
+    kb.adjust(1); await m.answer("<b>3. Желаемый размер постов сорола:</b>", reply_markup=kb.as_markup())
 async def ask_criteria(state, size, send):
     await state.update_data(post_size=size); await state.set_state(SorolForm.criteria)
-    await send("<b>4. Критерии, дополнительно:</b>\n<i>Что важно в соролe: пожелания, табу, жанры, активность. Если нет — напиши «нет».</i>")
+    await send("<b>4. Критерии к соролу:</b>\n<i>Что важно: пожелания, табу, жанры, активность. Если нет — напиши «нет».</i>")
 @dp.callback_query(SorolForm.post_size, F.data.startswith("ps_"))
 async def s3b(c: types.CallbackQuery, state: FSMContext):
     size = c.data.split("_", 1)[1]
-    await c.message.edit_text(f"<b>3. Размер постов:</b> {esc(size)}")
+    await c.message.edit_text(f"<b>3. Желаемый размер постов сорола:</b> {esc(size)}")
     await ask_criteria(state, size, c.message.answer); await c.answer()
 @dp.message(SorolForm.post_size)
 async def s3t(m, state): await ask_criteria(state, m.text or "", m.answer)
 @dp.message(SorolForm.criteria)
 async def s4(m, state):
     d = await state.get_data(); u = m.from_user
-    await bot.send_message(OWNER_ID, f"📩 <b>Поиск сорола</b>\nОт: {mention(u.id,u.full_name)}\nРоль: {esc(d.get('role'))}\nВозраст/пол: {esc(d.get('age_gender'))}\nРазмер постов: {esc(d.get('post_size'))}\nКритерии, дополнительно: {esc(m.text)}")
+    await bot.send_message(OWNER_ID, f"📩 <b>Поиск сорола</b>\nОт: {mention(u.id,u.full_name)}\nЖелаемая роль сорола: {esc(d.get('role'))}\nЖелаемые пол/возраст сорола: {esc(d.get('age_gender'))}\nЖелаемый размер постов сорола: {esc(d.get('post_size'))}\nКритерии к соролу: {esc(m.text)}")
     await state.clear(); await m.answer("✅ Отправлено создателю.")
 
 # Рест
@@ -654,6 +886,154 @@ async def rep2(m, state):
 async def q1(m, state):
     await bot.send_message(OWNER_ID, f"🦇 <b>Вопрос по сюжету</b>\nОт: {mention(m.from_user.id,m.from_user.full_name)}\n\n{esc(m.text)}")
     await state.clear(); await m.answer("🦇 Передал. Жди, пока у меня появится желание ответить.")
+
+# ---------- Анкета персонажа по шаблону (ЛС) → создатель одобряет → статья в Telegraph ----------
+def _ak_text(m): return clip(m.text or m.caption or "", 1500)
+def _ak_next(state_name, label, hint=""):
+    async def go(m, state, field, nxt):
+        await state.update_data(**{field: _ak_text(m)}); await state.set_state(nxt); await m.answer(f"<b>{label}</b>{hint}")
+    return go
+@dp.message(AnketaForm.fio, F.text)
+async def ak1(m, state): await _ak_next("", "2. Возраст:")(m, state, "fio", AnketaForm.age)
+@dp.message(AnketaForm.age, F.text)
+async def ak2(m, state): await _ak_next("", "3. Характер:")(m, state, "age", AnketaForm.character)
+@dp.message(AnketaForm.character, F.text)
+async def ak3(m, state): await _ak_next("", "4. Роль в сюжете, сфера деятельности, местонахождение:")(m, state, "character", AnketaForm.role)
+@dp.message(AnketaForm.role, F.text)
+async def ak4(m, state): await _ak_next("", "5. Биография:")(m, state, "role", AnketaForm.bio)
+@dp.message(AnketaForm.bio, F.text)
+async def ak5(m, state): await _ak_next("", "6. Хэдканоны:")(m, state, "bio", AnketaForm.headcanons)
+@dp.message(AnketaForm.headcanons, F.text)
+async def ak6(m, state): await _ak_next("", "7. Ваш хештег:", "\n<i>Например: #Иван. По нему бот будет засчитывать твои посты в норму.</i>")(m, state, "headcanons", AnketaForm.hashtag)
+@dp.message(AnketaForm.hashtag, F.text)
+async def ak7(m, state):
+    d = await state.get_data(); tag = norm_tag(m.text)
+    if not re.fullmatch(r"\w{2,40}", tag): return await m.answer("🪽 Хештег — 2–40 букв, цифр или «_», без пробелов и дефисов. Например: #Иван")
+    cur.execute("SELECT user_id FROM hashtags WHERE chat_id=? AND tag=?", (d["chat_id"], tag)); r = cur.fetchone()
+    if r and r[0] != m.from_user.id: return await m.answer("🪽 Этот хештег уже занят. Придумай другой.")
+    await state.update_data(hashtag=tag); await state.set_state(AnketaForm.username)
+    await m.answer("<b>8. Ваш юзернейм:</b>\n<i>Напиши @ник или «-», чтобы взять текущий из Телеграма.</i>")
+@dp.message(AnketaForm.username, F.text)
+async def ak8(m, state):
+    t = clip(m.text, 64)
+    if t in ("-", "—", ""): t = f"@{m.from_user.username}" if m.from_user.username else "нет"
+    await state.update_data(username=t, photos=[], mg=None); await state.set_state(AnketaForm.photos)
+    kb = InlineKeyboardBuilder(); kb.button(text="✅ Готово / без фото", callback_data="ak_done")
+    await m.answer("<b>9. Фото:</b>\nПришли одно или несколько фото (до 10). Когда закончишь — нажми «Готово». Фото не нужно — тоже «Готово».", reply_markup=kb.as_markup())
+@dp.message(AnketaForm.photos, F.photo)
+async def ak_photo(m, state):
+    d = await state.get_data(); ph = list(d.get("photos", []))
+    if len(ph) >= 10: return await m.answer("Максимум 10 фото. Жми «Готово».")
+    ph.append(m.photo[-1].file_id); await state.update_data(photos=ph)
+    if m.media_group_id and d.get("mg") == m.media_group_id: return        # альбом: отвечаем один раз
+    await state.update_data(mg=m.media_group_id)
+    kb = InlineKeyboardBuilder(); kb.button(text="✅ Готово", callback_data="ak_done")
+    await m.answer("📷 Фото принято. Ещё или «Готово».", reply_markup=kb.as_markup())
+@dp.message(AnketaForm.photos, F.text)
+async def ak_photo_text(m, state):
+    if (m.text or "").strip().lower() in ("готово", "пропустить", "-", "нет"): return await ak_finish(m.from_user, state)
+    await m.answer("Пришли фото или нажми «Готово».")
+@dp.callback_query(AnketaForm.photos, F.data == "ak_done")
+async def ak_done_cb(c: types.CallbackQuery, state: FSMContext):
+    await c.answer(); await ak_finish(c.from_user, state)
+
+def anketa_text(a, head=True):
+    s = (f"📋 <b>Анкета #{a['id']}</b>\nОт: {mention(a['user_id'], a['tg_name'])} · чат: {esc(a['chat_title'])}\n\n" if head else "")
+    return s + (f"<b>ФИО:</b> {esc(a['fio'])}\n<b>Возраст:</b> {esc(a['age'])}\n<b>Характер:</b> {esc(a['charac'])}\n"
+                f"<b>Роль в сюжете, сфера деятельности, местонахождение:</b> {esc(a['role'])}\n<b>Биография:</b> {esc(a['bio'])}\n"
+                f"<b>Хэдканоны:</b> {esc(a['head'])}\n<b>Хештег:</b> #{esc(a['hashtag'])}\n<b>Юзернейм:</b> {esc(a['username'])}")
+async def ak_finish(user, state):
+    d = await state.get_data(); await state.clear()
+    if not d.get("fio"): return await bot.send_message(user.id, "🪽 Анкета потерялась. Начни заново: +анкета в чате.")
+    cid = d["chat_id"]; photos = d.get("photos", [])
+    cur.execute("INSERT INTO anketas(chat_id,user_id,fio,age,charac,role,bio,head,hashtag,username,photos,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (cid, user.id, d["fio"], d["age"], d["character"], d["role"], d["bio"], d["headcanons"], d["hashtag"], d["username"], json.dumps(photos), time.time())); conn.commit()
+    aid = cur.lastrowid; title = str(cid)
+    try: title = (await bot.get_chat(cid)).title or title
+    except Exception: pass
+    a = dict(id=aid, user_id=user.id, tg_name=user.full_name, chat_title=title, fio=d["fio"], age=d["age"], charac=d["character"], role=d["role"], bio=d["bio"], head=d["headcanons"], hashtag=d["hashtag"], username=d["username"])
+    kb = InlineKeyboardBuilder(); kb.button(text="✅ Одобрить", callback_data=f"ak_y_{aid}"); kb.button(text="❌ Отклонить", callback_data=f"ak_n_{aid}")
+    try:
+        if len(photos) == 1: await bot.send_photo(OWNER_ID, photos[0])
+        elif photos: await bot.send_media_group(OWNER_ID, [types.InputMediaPhoto(media=f) for f in photos])
+        await send_chunks(OWNER_ID, anketa_text(a), kb.as_markup())
+    except Exception as e:
+        return await bot.send_message(user.id, f"🪽 Не смог отправить создателю: {esc(e)}\nПусть создатель напишет боту /start и попробуй снова.")
+    await bot.send_message(user.id, "✅ Анкета отправлена создателю на одобрение. Как решит — напишу сюда.")
+
+TELEGRAPH = "https://api.telegra.ph"
+async def telegraph_token():
+    tok = os.environ.get("TELEGRAPH_TOKEN") or kv_get("telegraph_token")
+    if tok: return tok
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
+        async with s.post(f"{TELEGRAPH}/createAccount", data={"short_name": "LogosBot", "author_name": "Логос"}) as r: j = await r.json(content_type=None)
+    if not j.get("ok"): raise RuntimeError(f"createAccount: {j}")
+    kv_set("telegraph_token", j["result"]["access_token"]); return j["result"]["access_token"]
+async def telegraph_upload(file_id):
+    buf = await bot.download(file_id)
+    fd = aiohttp.FormData(); fd.add_field("file", buf.read(), filename="photo.jpg", content_type="image/jpeg")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s:
+        async with s.post("https://telegra.ph/upload", data=fd) as r: j = await r.json(content_type=None)
+    if isinstance(j, list) and j and j[0].get("src"): return "https://telegra.ph" + j[0]["src"]
+    raise RuntimeError(f"upload: {j}")
+def anketa_nodes(a, photo_urls):
+    def para(label, text):
+        ch = [{"tag": "strong", "children": [label + ": "]}]
+        for i, ln in enumerate((text or "—").split("\n")):
+            if i: ch.append({"tag": "br"})
+            ch.append(ln)
+        return {"tag": "p", "children": ch}
+    nodes = [{"tag": "figure", "children": [{"tag": "img", "attrs": {"src": u}}]} for u in photo_urls]
+    for label, key in (("ФИО", "fio"), ("Возраст", "age"), ("Характер", "charac"), ("Роль в сюжете, сфера деятельности, местонахождение", "role"),
+                       ("Биография", "bio"), ("Хэдканоны", "head")): nodes.append(para(label, a[key]))
+    nodes.append(para("Хештег", "#" + a["hashtag"])); nodes.append(para("Юзернейм", a["username"]))
+    return nodes
+async def telegraph_publish(a, photos):
+    """Статья в Telegraph (фото грузятся туда же). -> (url, сколько фото не загрузилось)."""
+    urls, failed = [], 0
+    for f in photos:
+        try: urls.append(await telegraph_upload(f))
+        except Exception as e: failed += 1; print(f"telegraph upload: {e}")
+    tok = await telegraph_token()
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+        async with s.post(f"{TELEGRAPH}/createPage", data={"access_token": tok, "title": (a["fio"] or "Анкета")[:256], "author_name": (a["username"] or "")[:128],
+                                                           "content": json.dumps(anketa_nodes(a, urls), ensure_ascii=False)}) as r: j = await r.json(content_type=None)
+    if not j.get("ok"): raise RuntimeError(f"createPage: {j.get('error') or j}")
+    return j["result"]["url"], failed
+@dp.callback_query(F.data.regexp(r"^ak_[ynw]_\d+$"))
+async def anketa_cb(c: types.CallbackQuery):
+    """y — одобрить (статья в Telegraph), w — одобрить без статьи, n — отклонить."""
+    if c.from_user.id != OWNER_ID: return await c.answer("Анкеты решает создатель.", show_alert=True)
+    _, ans, aid = c.data.split("_"); aid = int(aid)
+    cur.execute("SELECT chat_id,user_id,fio,age,charac,role,bio,head,hashtag,username,photos,status FROM anketas WHERE id=?", (aid,)); r = cur.fetchone()
+    if not r: return await c.answer("Анкеты нет.", show_alert=True)
+    cid, uid, fio, age, charac, role, bio, head, tag, uname, photos, status = r
+    if status != "pending": return await c.answer("Уже решено.", show_alert=True)
+    try: await c.message.edit_reply_markup(reply_markup=None)
+    except Exception: pass
+    if ans == "n":
+        cur.execute("UPDATE anketas SET status='rejected' WHERE id=?", (aid,)); conn.commit()
+        await c.message.answer(f"❌ Анкета #{aid} отклонена.")
+        try: await bot.send_message(uid, "❌ Создатель отклонил твою анкету. Можно исправить и подать заново: +анкета")
+        except Exception: pass
+        return await c.answer()
+    await c.answer("Публикую…")
+    a = dict(id=aid, user_id=uid, tg_name="", chat_title="", fio=fio, age=age, charac=charac, role=role, bio=bio, head=head, hashtag=tag, username=uname)
+    url, failed = "", 0
+    if ans == "y":
+        try: url, failed = await telegraph_publish(a, json.loads(photos or "[]"))
+        except Exception as e:
+            kb = InlineKeyboardBuilder(); kb.button(text="🔁 Повторить", callback_data=f"ak_y_{aid}"); kb.button(text="✅ Одобрить без статьи", callback_data=f"ak_w_{aid}"); kb.button(text="❌ Отклонить", callback_data=f"ak_n_{aid}"); kb.adjust(1)
+            return await c.message.answer(f"🪽 Telegraph не принял анкету #{aid}: {esc(str(e)[:300])}", reply_markup=kb.as_markup())
+    cur.execute("UPDATE anketas SET status='approved',url=? WHERE id=?", (url, aid))
+    cur.execute("UPDATE users SET anketa_done=1,rp_nick=COALESCE(NULLIF(rp_nick,''),?) WHERE chat_id=? AND user_id=?", (clip(fio, 60), cid, uid))   # анкета засчитана автоматически
+    cur.execute("SELECT user_id FROM hashtags WHERE chat_id=? AND tag=?", (cid, tag)); o = cur.fetchone(); taken = bool(o and o[0] != uid)
+    if not taken: cur.execute("INSERT OR REPLACE INTO hashtags(chat_id,tag,user_id,anketa_id) VALUES(?,?,?,?)", (cid, tag, uid, aid))
+    conn.commit()
+    note = (f"\n⚠️ {failed} фото не загрузилось в Telegraph (они у тебя выше в этом чате)." if failed else "") + ("\n⚠️ Хештег уже занят другим игроком — не привязан." if taken else "")
+    await c.message.answer(f"✅ Анкета #{aid} одобрена и засчитана игроку. " + (f"Статья: {url}" if url else "Без статьи.") + note)
+    try: await bot.send_message(uid, f"✅ Твоя анкета одобрена и засчитана! " + (f"Статья: {url}\n" if url else "") + (f"Посты с хештегом #{tag} будут засчитываться в норму автоматически." if not taken else ""))
+    except Exception: pass
 
 # Анекдоты/цитаты от владельца
 @dp.message(Command("addjoke"))
@@ -711,30 +1091,62 @@ async def reply_lines(m, header, lines):
         chunk += line + "\n"
     if chunk: await m.reply(chunk)
 
-async def offer(m: types.Message, kind):
-    if m.chat.type == "private" or not m.reply_to_message: return await m.reply("Ответом на сообщение игрока. Или никак.")
-    p, t = m.from_user, m.reply_to_message.from_user; cid = m.chat.id
-    if p.id == t.id or t.is_bot: return await m.reply("Себе и боту — нельзя. Мне лень объяснять почему.")
-    ensure_user(cid, p); ensure_user(cid, t)
+async def offer(m: types.Message, kind, args=""):
+    if m.chat.type == "private": return
+    cid, p = m.chat.id, m.from_user
+    tid, tname, _ = pick_target(m, args, True)
+    if tid == 0: return await m.reply(UNKNOWN_AT)
+    if tid is None: return await m.reply("Ответом на сообщение игрока или @юзернеймом. Или никак.")
+    if tid == p.id: return await m.reply("Себе — нельзя. Мне лень объяснять почему.")
+    ensure_user(cid, p)
     if kind == "s":
-        if are_sorols(cid, p.id, t.id): return await m.reply("Вы и так соролы.")
+        if are_sorols(cid, p.id, tid): return await m.reply("Вы и так соролы.")
         if len(sorols_of(cid, p.id)) >= MAX_SOROLS: return await m.reply(f"У тебя уже {MAX_SOROLS} соролов. Хватит с тебя.")
-        if len(sorols_of(cid, t.id)) >= MAX_SOROLS: return await m.reply(f"У него уже {MAX_SOROLS} соролов.")
-        text = f"💞 {mention(p.id,p.full_name)} предлагает {mention(t.id,t.full_name)} стать соролами. Примешь?"
+        if len(sorols_of(cid, tid)) >= MAX_SOROLS: return await m.reply(f"У него уже {MAX_SOROLS} соролов.")
+        text = f"💞 {mention(p.id,p.full_name)} предлагает {mention(tid,tname)} стать соролами. Примешь?"
     else:
         if spouse_of(cid, p.id): return await m.reply("Ты уже в браке. Сначала разведись.")
-        if spouse_of(cid, t.id): return await m.reply("Он уже в браке.")
-        text = f"💍 {mention(p.id,p.full_name)} делает предложение {mention(t.id,t.full_name)}: вступить в брак. Согласие?"
+        if spouse_of(cid, tid): return await m.reply("Он уже в браке.")
+        text = f"💍 {mention(p.id,p.full_name)} делает предложение {mention(tid,tname)}: вступить в брак. Согласие?"
     kb = InlineKeyboardBuilder()
-    kb.button(text="🐰 Да", callback_data=f"{kind}y_{p.id}_{t.id}"); kb.button(text="🪽 Нет", callback_data=f"{kind}n_{p.id}_{t.id}")
+    kb.button(text="🐰 Да", callback_data=f"{kind}y_{p.id}_{tid}"); kb.button(text="🪽 Нет", callback_data=f"{kind}n_{p.id}_{tid}")
     await m.answer(text, reply_markup=kb.as_markup())
+
+async def force_pair(m, args, kind):
+    """Админская команда: «соролы @user1 @user2» / «брак @user1 @user2» — без согласия."""
+    ts = pick_targets(m, args)
+    if len(ts) < 2: return await m.reply("Два игрока: «соролы @user1 @user2» или «брак @user1 @user2».")
+    (a, _), (b, _) = ts[0], ts[1]
+    if 0 in (a, b): return await m.reply(UNKNOWN_AT)
+    if a == b: return await m.reply("Это один и тот же человек.")
+    cid = m.chat.id
+    if kind == "s":
+        if are_sorols(cid, a, b): return await m.reply("Они и так соролы.")
+        add_sorol(cid, a, b); await m.reply(f"💞 {name_of(cid,a)} и {name_of(cid,b)} теперь соролы. По решению админа. 🎉")
+    else:
+        del_marriage(cid, a); del_marriage(cid, b); add_marriage(cid, a, b)
+        await m.reply(f"💍 {name_of(cid,a)} и {name_of(cid,b)} теперь в браке. По решению админа. 🎉")
+
+def _args_of(m, cmd, *phrases):
+    if cmd and cmd.args: return cmd.args
+    return re.sub(r"(?i)^\s*(?:" + "|".join(phrases) + r")", "", m.text or "") if phrases else ""
 
 @dp.message(Command("sorol_offer", "сорольство"))
 @dp.message(F.text.lower().startswith(("предложить сорольство", "стать соролами")))
-async def propose_sorol(m: types.Message): await offer(m, "s")
+async def propose_sorol(m: types.Message, cmd: CommandObject = None):
+    args = _args_of(m, cmd, "предложить сорольство", "стать соролами")
+    if m.chat.type != "private" and len(pick_targets(m, args)) >= 2:
+        if not await is_admin(m.chat.id, m.from_user.id): return await m.reply("Соединять соролов могут только админы.")
+        return await force_pair(m, args, "s")
+    await offer(m, "s", args)
 @dp.message(Command("marry", "брак"))
 @dp.message(F.text.lower().startswith(("предложить брак", "вступить в брак")))
-async def propose_marry(m: types.Message): await offer(m, "m")
+async def propose_marry(m: types.Message, cmd: CommandObject = None):
+    args = _args_of(m, cmd, "предложить брак", "вступить в брак")
+    if m.chat.type != "private" and len(pick_targets(m, args)) >= 2:
+        if not await is_admin(m.chat.id, m.from_user.id): return await m.reply("Заключать браки без согласия могут только админы.")
+        return await force_pair(m, args, "m")
+    await offer(m, "m", args)
 
 @dp.callback_query(F.data.regexp(r"^[sm][yn]_\d+_\d+$"))
 async def union_cb(c: types.CallbackQuery):
@@ -769,17 +1181,29 @@ async def unsorol(m: types.Message, cmd: CommandObject = None):
     if m.chat.type == "private": return
     cid, uid = m.chat.id, m.from_user.id; mine = sorols_of(cid, uid)
     if not mine: return await m.reply("У тебя нет соролов. Свободен.")
-    t = reply_target(m); tid = t.id if t else None
+    tid, _, _ = pick_target(m, (cmd.args if cmd else "") or "", True)
+    if tid == 0: return await m.reply(UNKNOWN_AT)
     if tid is None and cmd and (cmd.args or "").strip().isdigit(): tid = int(cmd.args.strip())
     if tid is None and len(mine) == 1: tid = mine[0]
-    if tid is None: return await m.reply("С кем? Ответом на сообщение сорола или ID.")
+    if tid is None: return await m.reply("С кем? Ответом на сообщение сорола, @юзернеймом или ID.")
     if tid not in mine: return await m.reply("Это не твой сорол.")
     del_sorol(cid, uid, tid); await m.reply(f"💔 Сорольство с {name_of(cid,tid)} разорвано. Живи дальше.")
 
-# Списки
+# Списки. Админ: «соролы @user1 @user2» — соединить без согласия
 @dp.message(Command("sorols", "соролы"))
-async def list_sorols(m: types.Message):
+async def list_sorols(m: types.Message, cmd: CommandObject = None):
     if m.chat.type == "private": return
+    args = ((cmd.args if cmd else "") or "").strip()
+    if args:
+        ts = pick_targets(m, args)
+        if len(ts) >= 2:
+            if not await is_admin(m.chat.id, m.from_user.id): return await m.reply("Соединять соролов могут только админы.")
+            return await force_pair(m, args, "s")
+        if len(ts) == 1:
+            uid = ts[0][0]
+            if uid == 0: return await m.reply(UNKNOWN_AT)
+            ss = sorols_of(m.chat.id, uid)
+            return await m.reply(f"💞 Соролы {name_of(m.chat.id,uid)}: " + (", ".join(name_of(m.chat.id, x) for x in ss) or "нет."))
     cur.execute("SELECT user_a,user_b FROM rp_sorols WHERE chat_id=?", (m.chat.id,)); rows = cur.fetchall()
     if not rows: return await m.reply("Соролов нет. Пусто, как в моей душе.")
     await reply_lines(m, "💞 <b>Соролы:</b>", [f"{name_of(m.chat.id,a)} + {name_of(m.chat.id,b)}" for a, b in rows])
@@ -790,34 +1214,35 @@ async def list_marriages(m: types.Message):
     if not rows: return await m.reply("Браков нет. Любовь умерла. Или не рождалась.")
     await reply_lines(m, "💍 <b>Браки:</b>", [f"{name_of(m.chat.id,a)} + {name_of(m.chat.id,b)}" for a, b in rows])
 
-# Принудительно (только владелец)
+# Принудительно (владелец чата; то же умеют админы через «соролы @a @b» / «брак @a @b»)
 @dp.message(Command("sorol_force"))
 async def force_sorol(m: types.Message, cmd: CommandObject):
     if not await is_creator(m.chat.id, m.from_user.id): return
-    ids = [int(x) for x in (cmd.args or "").split() if x.isdigit()]
-    if len(ids) < 2: return await m.reply("Два ID.")
-    add_sorol(m.chat.id, ids[0], ids[1])
-    await m.reply(f"💞 {name_of(m.chat.id,ids[0])} и {name_of(m.chat.id,ids[1])} теперь соролы. Без согласия. Мне похуй.")
+    await force_pair(m, cmd.args, "s")
 @dp.message(Command("marry_force"))
 async def force_marry(m: types.Message, cmd: CommandObject):
     if not await is_creator(m.chat.id, m.from_user.id): return
-    ids = [int(x) for x in (cmd.args or "").split() if x.isdigit()]
-    if len(ids) < 2: return await m.reply("Два ID.")
-    del_marriage(m.chat.id, ids[0]); del_marriage(m.chat.id, ids[1]); add_marriage(m.chat.id, ids[0], ids[1])
-    await m.reply(f"💍 {name_of(m.chat.id,ids[0])} и {name_of(m.chat.id,ids[1])} теперь в браке. Без согласия. Мне похуй.")
+    await force_pair(m, cmd.args, "m")
 
 # ---------- Семья ----------
 @dp.message(Command("adopt", "усыновить", "удочерить", "ребёнок"))
-async def adopt(m: types.Message):
-    if m.chat.type == "private" or not m.reply_to_message: return await m.reply("Ответом на сообщение.")
-    p, c = m.from_user, m.reply_to_message.from_user
-    if p.id == c.id or c.is_bot: return await m.reply("Нет.")
-    cur.execute("INSERT OR IGNORE INTO family(chat_id,parent,child) VALUES(?,?,?)", (m.chat.id, p.id, c.id)); conn.commit()
-    await m.reply(f"🪽 {mention(p.id,p.full_name)} теперь родитель {mention(c.id,c.full_name)}. Поздравляю. Наверное.")
+async def adopt(m: types.Message, cmd: CommandObject = None):
+    if m.chat.type == "private": return
+    uid, name, _ = pick_target(m, (cmd.args if cmd else "") or "", True)
+    if uid == 0: return await m.reply(UNKNOWN_AT)
+    if uid is None: return await m.reply("Ответом на сообщение или @юзернеймом.")
+    p = m.from_user
+    if p.id == uid: return await m.reply("Нет.")
+    ensure_user(m.chat.id, p)
+    cur.execute("INSERT OR IGNORE INTO family(chat_id,parent,child) VALUES(?,?,?)", (m.chat.id, p.id, uid)); conn.commit()
+    await m.reply(f"🪽 {mention(p.id,p.full_name)} теперь родитель {mention(uid,name)}. Поздравляю. Наверное.")
 @dp.message(Command("disown", "отказаться"))
-async def disown(m: types.Message):
-    if m.chat.type == "private" or not m.reply_to_message: return
-    cur.execute("DELETE FROM family WHERE chat_id=? AND parent=? AND child=?", (m.chat.id, m.from_user.id, m.reply_to_message.from_user.id)); conn.commit()
+async def disown(m: types.Message, cmd: CommandObject = None):
+    if m.chat.type == "private": return
+    uid, _, _ = pick_target(m, (cmd.args if cmd else "") or "", True)
+    if uid == 0: return await m.reply(UNKNOWN_AT)
+    if uid is None: return
+    cur.execute("DELETE FROM family WHERE chat_id=? AND parent=? AND child=?", (m.chat.id, m.from_user.id, uid)); conn.commit()
     await m.reply("🪽 Связь разорвана.")
 @dp.message(Command("children", "дети"))
 async def children(m: types.Message):
@@ -827,53 +1252,68 @@ async def children(m: types.Message):
     await m.reply("🪽 <b>Твои дети:</b>\n" + "\n".join(name_of(m.chat.id, r[0]) for r in rows))
 
 # ---------- Профиль ----------
-def game_totals(chat_id, uid):
-    cur.execute("SELECT COALESCE(SUM(games),0),COALESCE(SUM(wins),0) FROM game_stats WHERE chat_id=? AND user_id=?", (chat_id, uid)); g, w = cur.fetchone()
-    cur.execute("SELECT games,wins FROM mafia_stats WHERE user_id=?", (uid,)); r = cur.fetchone() or (0, 0)
-    return g + r[0], w + r[1]
-def banner_of(chat_id, uid):
-    cur.execute("SELECT banner FROM users WHERE chat_id=? AND user_id=?", (chat_id, uid)); r = cur.fetchone(); return (r[0] if r else "") or ""
+LINE = "┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈"
+def bar(v, mx, n=10):
+    k = round(n * min(max(v, 0), max(mx, 1)) / max(mx, 1))
+    if v > 0: k = max(1, k)
+    return "▰" * k + "▱" * (n - k)
+def plain_name(cid, uid):
+    cur.execute("SELECT rp_nick,tg_name FROM users WHERE chat_id=? AND user_id=?", (cid, uid)); r = cur.fetchone()
+    return esc((r[0] or r[1]) if r else uid)
+HR = "▬▬▬▬▬▬▬▬▬▬▬▬▬▬"
+def sec(title, *rows):
+    """Секция карточки: заголовок + цитата со строками."""
+    body = "\n".join(r for r in rows if r)
+    return f"{title}\n<blockquote>{body}</blockquote>" if body else ""
 @dp.message(Command("profile", "профиль", "info", "инфо", "кто_ты"))
-@dp.message(F.text.lower().startswith(("логос кто я", "кто я")))
-async def profile(m: types.Message):
+@dp.message(F.text.lower().startswith(("логос кто я", "лог кто я", "кто я")))
+async def profile(m: types.Message, cmd: CommandObject = None):
     if m.chat.type == "private": return
-    target = m.reply_to_message.from_user if m.reply_to_message else m.from_user
-    if target.is_bot: return await m.reply("Я не веду досье на ботов.")
-    ensure_user(m.chat.id, target); u = get_user(m.chat.id, target.id); now = time.time()
-    rest = f"до {fmt_ts(u[4])}" if u[4] > now else "нет"
-    aw = awards_of(m.chat.id, target.id); gp, gw = game_totals(m.chat.id, target.id)
-    text = (
-        f"🦇 <b>Профиль</b>\n{mention(target.id, u[0], u[1])}\n"
-        f"Био: {esc(u[12]) or '—'}\nДР: {esc(u[13]) or '—'} · Город: {esc(u[14]) or '—'}\n"
-        f"Титул: {esc(u[15]) or '—'} · Тег: {esc(tag_of(m.chat.id, target.id)) or '—'} · Ранг: {esc(u[16]) or '—'}\n"
-        f"Награды: {' · '.join(esc(a) for a in aw) or '—'}\n"
-        f"Баланс: {u[18]} 🦇 · Репутация: {u[19]}\n"
-        f"Игры: {gp} · Победы: {gw}\n"
-        f"Посты: {u[7]}/{POST_NORM}\nРест: {rest} · Варны: {count_warns(m.chat.id,target.id)}\n{rel_line(m.chat.id,target.id)}")
-    bn = banner_of(m.chat.id, target.id)
-    if bn:
-        try:
-            if len(text) <= 1000: return await m.reply_photo(bn, caption=text)      # лимит подписи к фото — 1024
-            await m.reply_photo(bn, caption=f"🖼 {mention(target.id, u[0], u[1])}")
-        except Exception: pass                                                       # file_id протух — покажем без картинки
-    await m.reply(text)
-
-@dp.message(Command("banner", "баннер"))
-async def cmd_banner(m: types.Message, cmd: CommandObject = None):
-    """Баннер профиля: ответом на картинку — «баннер», либо фото с подписью /баннер. «баннер снять» — убрать."""
-    if m.chat.type == "private": return
-    ensure_user(m.chat.id, m.from_user)
-    arg = ((cmd.args if cmd else "") or "").strip().lower()
-    if arg in ("снять", "убрать", "удалить", "off"):
-        set_field(m.chat.id, m.from_user.id, "banner", ""); return await m.reply("🦇 Баннер убрал. Пустота тебе идёт.")
-    src = None
-    for msg in (m, m.reply_to_message):
-        if msg and msg.photo: src = msg; break
-    if not src:
-        if banner_of(m.chat.id, m.from_user.id): return await m.reply("🖼 Баннер уже стоит. Новый — ответь на картинку командой «баннер». Убрать — «баннер снять».")
-        return await m.reply("🖼 Ответь на картинку командой «баннер» (или пришли фото с подписью /баннер) — она станет баннером твоего профиля.")
-    set_field(m.chat.id, m.from_user.id, "banner", src.photo[-1].file_id)
-    await m.reply("🖼 Баннер поставлен. Смотри в «профиль».")
+    cid = m.chat.id; args = (cmd.args if cmd else "") or ""
+    rt = m.reply_to_message
+    if rt and rt.from_user and rt.from_user.is_bot and not args.strip(): return await m.reply("Я не веду досье на ботов.")
+    tid, tname, _ = pick_target(m, args, True)
+    if tid == 0: return await m.reply(UNKNOWN_AT)
+    if tid is None: ensure_user(cid, m.from_user); tid = m.from_user.id
+    u = get_user(cid, tid)
+    if not u: return await m.reply(UNKNOWN_AT)
+    now = time.time(); mc = msg_counts(cid, tid); tg = tag_of(cid, tid)
+    cur.execute("SELECT credit_score,bankrupt_until,job,joined FROM users WHERE chat_id=? AND user_id=?", (cid, tid)); cs, bk, job, joined = cur.fetchone()
+    loan = active_loan(cid, tid); aw = awards_of(cid, tid)
+    # --- шапка ---
+    flags = ("  ·  🆕 <b>нью</b>" if joined and now - joined < NEW_DAYS * DAY else "")
+    L = [f"🦇 <b>ПРОФИЛЬ</b>{flags}", HR, f"👤 <b>{mention(tid, u[0], u[1])}</b>"]
+    badges = [x for x in ((f"🎖 {esc(u[15])}" if u[15] else ""), (f"🏷 {esc(tg)}" if tg else ""), (f"⭐ {esc(u[16])}" if u[16] else "")) if x]
+    if badges: L.append("  ·  ".join(badges))
+    meta = [x for x in ((f"🎂 {esc(u[13])}" if u[13] else ""), (f"🏙 {esc(u[14])}" if u[14] else "")) if x]
+    if meta: L.append("  ·  ".join(meta))
+    if u[12]: L.append(f"<i>«{esc(u[12])}»</i>")
+    # --- активность ---
+    anketa = "✅ принята" if u[3] else f"⏳ ещё {days_word(max(0, (u[2] - now) // DAY))}"
+    L += ["", sec("📊 <b>АКТИВНОСТЬ</b>",
+        f"💬 сегодня <b>{mc[0]}</b>  ·  месяц <b>{mc[2]}</b>  ·  всего <b>{fmt_n(mc[3])}</b>",
+        f"📅 неделя  {bar(mc[1], MSG_NORM_WEEK)}  <b>{mc[1]}/{MSG_NORM_WEEK}</b>",
+        f"📝 посты   {bar(u[7], POST_NORM)}  <b>{u[7]}/{POST_NORM}</b>",
+        f"📋 анкета: {anketa}")]
+    # --- финансы ---
+    fin = [f"🦇 <b>{fmt_n(u[18])}</b> логсов  ·  ⭐ реп. <b>{u[19]}</b>",
+           f"💼 {esc(job) if job else 'безработный'}  ·  🏦 рейтинг <b>{cs}</b> ({score_label(cs)})"]
+    if loan: fin.append(f"📉 долг <b>{fmt_n(loan[2])}</b> до {fmt_ts(loan[4])}" + (" ⚠️ просрочен" if loan[4] < now else ""))
+    if bk > now: fin.append(f"🏴 банкрот до {fmt_ts(bk)}")
+    L += ["", sec("💰 <b>ФИНАНСЫ</b>", *fin)]
+    # --- отношения ---
+    sp = spouse_of(cid, tid); ss = sorols_of(cid, tid)
+    L += ["", sec("💞 <b>ОТНОШЕНИЯ</b>",
+        f"💍 брак: {name_of(cid, sp) if sp else '—'}",
+        f"🦇 соролы: {', '.join(name_of(cid, x) for x in ss) if ss else '—'}",
+        "🤝 " + bond_top_line(cid, tid).replace("Лучшие отношения: ", "лучшая связь: "))]
+    if aw: L += ["", sec("🏆 <b>НАГРАДЫ</b>", " · ".join(esc(a) for a in aw))]
+    status = []
+    if u[4] > now: status.append(f"🛌 рест до {fmt_ts(u[4])}")
+    wn = count_warns(cid, tid)
+    if wn: status.append(f"⚠️ варны {wn}/{WARN_LIMIT}")
+    if status: L += ["", "  ·  ".join(status)]
+    await m.reply("\n".join(L))
 # Поля профиля: храним сырой текст, экранируем при выводе (раньше экранировалось дважды)
 async def set_profile(m, cmd, field, limit, ok, default=None):
     if m.chat.type == "private": return
@@ -881,54 +1321,8 @@ async def set_profile(m, cmd, field, limit, ok, default=None):
     set_field(m.chat.id, m.from_user.id, field, clip(cmd.args or default or "", limit)); await m.reply(ok)
 @dp.message(Command("bio", "о_себе", "описание"))
 async def bio(m: types.Message, cmd: CommandObject): await set_profile(m, cmd, "bio", 300, "🦇 Записал. Наверное, это важно. Или нет.")
-MONTHS_RU = {"января":1,"февраля":2,"марта":3,"апреля":4,"мая":5,"июня":6,"июля":7,"августа":8,"сентября":9,"октября":10,"ноября":11,"декабря":12}
-MONTH_NAMES = ["", "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
-def parse_bday(text):
-    """«05.03», «5.3.2001», «5 марта», «5 марта 2001» → (день, месяц, год|None) или None."""
-    t = (text or "").strip().lower().replace("/", ".").replace("-", ".").rstrip(".")
-    mm = re.match(r"^(\d{1,2})[.\s]+(\d{1,2})(?:[.\s]+(\d{4}))?(?:\s*г(?:ода|\.)?)?$", t)
-    if mm: d, mo, y = int(mm.group(1)), int(mm.group(2)), int(mm.group(3)) if mm.group(3) else None
-    else:
-        mm = re.match(r"^(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?(?:\s*г(?:ода|\.)?)?$", t)
-        if not mm or mm.group(2) not in MONTHS_RU: return None
-        d, mo, y = int(mm.group(1)), MONTHS_RU[mm.group(2)], int(mm.group(3)) if mm.group(3) else None
-    if y is not None and not 1900 <= y <= datetime.datetime.now(MSK).year: return None
-    try: datetime.date(y or 2000, mo, d)            # 2000 — високосный, 29.02 допустим
-    except ValueError: return None
-    return d, mo, y
-def fmt_bday(d, mo, y): return f"{d:02d}.{mo:02d}" + (f".{y}" if y else "")
 @dp.message(Command("birthday", "др"))
-async def bday(m: types.Message, cmd: CommandObject):
-    if m.chat.type == "private": return
-    ensure_user(m.chat.id, m.from_user); arg = (cmd.args or "").strip()
-    if not arg:
-        cur_b = get_user(m.chat.id, m.from_user.id)[13]
-        return await m.reply(f"🎂 Твой ДР: {esc(cur_b) or 'не указан'}.\nУказать: «др 05.03» или «др 5 марта 2001». Убрать: «др снять».")
-    if arg.lower() in ("снять", "убрать", "удалить"):
-        set_field(m.chat.id, m.from_user.id, "birthday", ""); return await m.reply("🦇 ДР стёр. Поздравлять не буду. Мне легче.")
-    p = parse_bday(arg)
-    if not p: return await m.reply("🦇 Не понял дату. Пример: «др 05.03» или «др 5 марта 2001».")
-    set_field(m.chat.id, m.from_user.id, "birthday", fmt_bday(*p))
-    await m.reply(f"🎂 ДР записан: <b>{fmt_bday(*p)}</b>. В этот день созову всех поздравить. И подарю {BDAY_GIFT} логсов.")
-@dp.message(Command("birthdays", "дни_рождения", "именинники"))
-async def cmd_birthdays(m: types.Message):
-    if m.chat.type == "private": return
-    today = datetime.datetime.now(MSK).date(); rows = []
-    cur.execute("SELECT user_id,birthday FROM users WHERE chat_id=? AND left_chat=0 AND birthday!=''", (m.chat.id,))
-    for uid, b in cur.fetchall():
-        p = parse_bday(b)
-        if not p: continue
-        d, mo, y = p
-        for yr in (today.year, today.year + 1):
-            try: nxt = datetime.date(yr, mo, d)
-            except ValueError: nxt = datetime.date(yr, 2, 28)
-            if nxt >= today: break
-        rows.append(((nxt - today).days, uid, d, mo))
-    rows.sort()
-    if not rows: return await m.reply("🎂 Ни у кого не указан ДР. «др 05.03» — и я запомню.")
-    await m.reply("🎂 <b>Ближайшие ДР:</b>\n" + "\n".join(
-        f"• {name_of(m.chat.id, uid)} — {d} {MONTH_NAMES[mo]}" + (" <b>(сегодня!)</b>" if n == 0 else f" (через {days_word(n)})")
-        for n, uid, d, mo in rows[:10]))
+async def bday(m: types.Message, cmd: CommandObject): await set_profile(m, cmd, "birthday", 30, "🦇 ДР записан. Поздравлю. Может быть.")
 @dp.message(Command("city", "город"))
 async def city(m: types.Message, cmd: CommandObject): await set_profile(m, cmd, "city", 60, "🦇 Город записан.")
 @dp.message(Command("nick", "ник"))
@@ -975,25 +1369,6 @@ async def tag_cmd(m: types.Message, cmd: CommandObject):
         note = f"\n⚠️ В Телеграме тег не встал ({esc(str(e)[:150])}). В топе он будет. Боту нужны права админа с «Управление тегами»; админам/создателю тег поставить нельзя."
     await m.reply((f"🪽 {mention(uid, name)} получает тег: <b>{esc(text)}</b>." if text else f"🪽 Тег {mention(uid, name)} убран.") + note)
 
-@dp.message(Command("newtag", "ньютег"))
-async def newtag_cmd(m: types.Message, cmd: CommandObject):
-    """+ньютег @ник Тег (или ответом) — выдаёт тег, созывает всех и приветствует новичка."""
-    if m.chat.type == "private": return
-    cid = m.chat.id; ensure_user(cid, m.from_user)
-    if not await is_admin(cid, m.from_user.id): return await m.reply("Тег новичку выдаёт модер.")
-    uid, name, text = pick_target(m, cmd.args)
-    if uid == 0: return await m.reply(UNKNOWN_AT)
-    text = text.strip()
-    if not uid or not text: return await m.reply("🪽 «+ньютег @ник Тег» (или ответом на сообщение: «+ньютег Тег»). До 16 символов, без эмодзи.")
-    if len(text) > 16: return await m.reply(f"🪽 Тег — до 16 символов, у тебя {len(text)}.")
-    if EMOJI_RE.search(text): return await m.reply("🪽 Эмодзи в теге нельзя — Телеграм не пропускает.")
-    set_field(cid, uid, "tag", text); warn = ""
-    try: await tg_set_tag(cid, uid, text)
-    except Exception as e:
-        warn = f"\n⚠️ В Телеграме тег не встал ({esc(str(e)[:150])}). В топе он будет. Боту нужны права админа с «Управление тегами»."
-    await summon(cid, f"🦇 Поприветствуем <b>{esc(text)}</b>! Добро пожаловать, как вы? Я Логос - страж этого чата.\n{mention(uid, name)}", exclude={uid})
-    if warn: await m.answer(warn)
-
 # ---------- Админы бота ----------
 @dp.message(Command("admins", "админы", "модеры"))
 async def admins_list(m: types.Message):
@@ -1005,20 +1380,21 @@ async def admins_list(m: types.Message):
 @dp.message(Command("promote", "повысить"))
 async def promote(m: types.Message, cmd: CommandObject):
     if m.chat.type == "private" or not await is_creator(m.chat.id, m.from_user.id): return await m.reply("Только владелец.")
-    t = reply_target(m)
-    if not t: return await m.reply("Ответом на сообщение.")
-    try: level = int((cmd.args or "1").split()[0])
+    r = await resolve(m, cmd.args or "")
+    if not r: return
+    uid, name, rest = r
+    try: level = int((rest or "1").split()[0])
     except ValueError: level = 1
     if level not in (1, 2, 3): return await m.reply("1/2/3.")
-    cur.execute("INSERT OR REPLACE INTO admins(chat_id,user_id,level) VALUES(?,?,?)", (m.chat.id, t.id, level)); conn.commit()
-    await m.reply(f"🪽 {mention(t.id,t.full_name)} повышен до уровня {level}. Теперь может пользоваться командами модерации.")
+    cur.execute("INSERT OR REPLACE INTO admins(chat_id,user_id,level) VALUES(?,?,?)", (m.chat.id, uid, level)); conn.commit()
+    await m.reply(f"🪽 {mention(uid,name)} повышен до уровня {level}. Теперь может пользоваться командами модерации.")
 @dp.message(Command("demote", "понизить", "снять_админа"))
-async def demote(m: types.Message):
+async def demote(m: types.Message, cmd: CommandObject = None):
     if m.chat.type == "private" or not await is_creator(m.chat.id, m.from_user.id): return await m.reply("Только владелец.")
-    t = reply_target(m)
-    if not t: return await m.reply("Ответом на сообщение.")
-    cur.execute("DELETE FROM admins WHERE chat_id=? AND user_id=?", (m.chat.id, t.id)); conn.commit()
-    await m.reply(f"🪽 {mention(t.id,t.full_name)} лишён полномочий бота.")
+    r = await resolve(m, (cmd.args if cmd else "") or "")
+    if not r: return
+    cur.execute("DELETE FROM admins WHERE chat_id=? AND user_id=?", (m.chat.id, r[0])); conn.commit()
+    await m.reply(f"🪽 {mention(r[0],r[1])} лишён полномочий бота.")
 
 # ---------- Наказания ----------
 UNITS = {"м":60,"мин":60,"минута":60,"минуты":60,"минут":60,"m":60,"min":60,"ч":3600,"час":3600,"часа":3600,"часов":3600,"h":3600,"д":86400,"дн":86400,"день":86400,"дня":86400,"дней":86400,"d":86400,"н":604800,"нед":604800,"неделя":604800,"недели":604800,"w":604800,"мес":2592000,"месяц":2592000,"месяца":2592000}
@@ -1056,17 +1432,10 @@ async def apply_mute(chat_id, uid, sec):
 async def apply_ban(chat_id, uid, sec): await bot.ban_chat_member(chat_id, uid, until_date=_limit(sec))
 async def mod_guard(m): return m.chat.type != "private" and m.from_user and await is_admin(m.chat.id, m.from_user.id)
 async def target_guard(m, args):
-    args = (args or "").strip(); reply = m.reply_to_message
-    if reply and reply.from_user:
-        t = reply.from_user
-        if t.is_bot: await m.reply("Ботов не трогаю."); return None
-        uid, name = t.id, t.full_name
-    else:
-        first, _, rest = args.partition(" ")
-        if not first.isdigit(): await m.reply("Ответом или ID."); return None
-        uid, args = int(first), rest.strip()
-        cur.execute("SELECT tg_name FROM users WHERE chat_id=? AND user_id=?", (m.chat.id, uid)); r = cur.fetchone()
-        name = r[0] if r else str(uid)
+    r = await resolve(m, args)
+    if not r: return None
+    uid, name, args = r
+    if uid == bot.id: await m.reply("Ботов не трогаю."); return None
     if await is_creator(m.chat.id, uid): await m.reply("Владельца нельзя. Я не самоубийца."); return None
     if await is_admin(m.chat.id, uid) and not await is_creator(m.chat.id, m.from_user.id): await m.reply("Админов только владелец может трогать."); return None
     return uid, name, args
@@ -1136,9 +1505,9 @@ async def cmd_warn(m: types.Message, cmd: CommandObject):
     await m.reply(f"🪽 {mention(uid,name)} получает предупреждение ({n}/{WARN_LIMIT}).\nДействует: {'бессрочно' if not until else 'до '+fmt_ts(until)}\nПричина: {esc(reason) or '—'}")
     if n >= WARN_LIMIT:
         try:
-            await apply_mute(m.chat.id, uid, WARN_LIMIT_MUTE_HOURS*3600)
-            add_pun(m.chat.id, uid, "mute", f"авто: {WARN_LIMIT} варна", bot.id, WARN_LIMIT_MUTE_HOURS*3600)
-            await m.answer(f"🦇 {mention(uid,name)} набрал {WARN_LIMIT} варна — мут на {WARN_LIMIT_MUTE_HOURS}ч.")
+            await apply_ban(m.chat.id, uid, None)
+            add_pun(m.chat.id, uid, "ban", f"авто: {WARN_LIMIT} варна", bot.id, None)
+            await m.answer(f"🦇 {mention(uid,name)} набрал {WARN_LIMIT} варна — бан навсегда.")
         except Exception as e: await m.answer(f"🪽 {esc(e)}{NO_RIGHTS}")
 @dp.message(Command("unwarn", "снять_варн", "анварн", "унварн"))
 async def cmd_unwarn(m: types.Message, cmd: CommandObject):
@@ -1176,35 +1545,59 @@ async def cmd_punished(m: types.Message):
 @dp.message(Command("rest", "рест"))
 async def cmd_rest(m: types.Message, cmd: CommandObject):
     if m.chat.type == "private" or not await is_admin(m.chat.id, m.from_user.id): return
-    t = reply_target(m)
-    if not t: return await m.reply("Ответом на сообщение игрока.")
-    try: days = int(cmd.args)
-    except (TypeError, ValueError): return await m.reply("Укажи число дней.")
+    r = await resolve(m, cmd.args)
+    if not r: return
+    uid, _, rest_args = r
+    try: days = int((rest_args or "").split()[0])
+    except (IndexError, ValueError): return await m.reply("Укажи число дней.")
     if not 1 <= days <= MAX_REST_DAYS: return await m.reply(f"1–{MAX_REST_DAYS}.")
-    ensure_user(m.chat.id, t); u = get_user(m.chat.id, t.id); now = time.time()
+    u = get_user(m.chat.id, uid); now = time.time()
+    if not u: return await m.reply(UNKNOWN_AT)
     if u[5] and now - u[5] < REST_COOLDOWN_DAYS*DAY: return await m.reply("Рест недавно был.")
-    cur.execute("UPDATE users SET rest_until=?,last_rest_taken=? WHERE chat_id=? AND user_id=?", (now + days*DAY, now, m.chat.id, t.id)); conn.commit()
-    await m.reply(f"🛌 {mention(t.id,u[0],u[1])} свалил в закат на {days_word(days)}.")
+    cur.execute("UPDATE users SET rest_until=?,last_rest_taken=? WHERE chat_id=? AND user_id=?", (now + days*DAY, now, m.chat.id, uid)); conn.commit()
+    await m.reply(f"🛌 {mention(uid,u[0],u[1])} свалил в закат на {days_word(days)}.")
 @dp.message(Command("unrest", "унрест"))
-async def cmd_unrest(m: types.Message):
+async def cmd_unrest(m: types.Message, cmd: CommandObject = None):
     if m.chat.type == "private" or not await is_admin(m.chat.id, m.from_user.id): return
-    t = reply_target(m)
-    if not t: return
-    set_field(m.chat.id, t.id, "rest_until", 0); await m.reply("🐰 Вернулся. Работай.")
+    r = await resolve(m, (cmd.args if cmd else "") or "")
+    if not r: return
+    set_field(m.chat.id, r[0], "rest_until", 0); await m.reply("🐰 Вернулся. Работай.")
 @dp.message(Command("anketa", "анкета"))
-async def cmd_anketa(m: types.Message, cmd: CommandObject):
+async def cmd_anketa(m: types.Message, cmd: CommandObject = None):
+    """+анкета — для всех: анкета по шаблону в ЛС бота. Админ ответом/@юзом на игрока — отметить анкету сданной вручную."""
+    if m.chat.type == "private": return
+    cid = m.chat.id
+    if await is_admin(cid, m.from_user.id):
+        uid, name, nick_text = pick_target(m, (cmd.args if cmd else "") or "", True)
+        if uid == 0: return await m.reply(UNKNOWN_AT)
+        if uid and uid != m.from_user.id:
+            nick = clip(nick_text, 60) or None
+            cur.execute("UPDATE users SET anketa_done=1,rp_nick=COALESCE(?,rp_nick) WHERE chat_id=? AND user_id=?", (nick, cid, uid)); conn.commit()
+            return await m.reply(f"🪽 Анкета {mention(uid,name,nick)} принята.")
+    ensure_user(cid, m.from_user)
+    await link_button(m, "", "📝 Заполнить анкету", f"anketa_{cid}", "Анкета по шаблону — в личке бота. Жми.")
+@dp.message(Command("anketas", "анкеты", "список_анкет"))
+async def cmd_anketas(m: types.Message, cmd: CommandObject = None):
+    """список анкет — кто сдал, кто нет (админам)."""
     if m.chat.type == "private" or not await is_admin(m.chat.id, m.from_user.id): return
-    t = reply_target(m)
-    if not t: return await m.reply("Ответом на сообщение игрока.")
-    ensure_user(m.chat.id, t); nick = clip(cmd.args, 60) or None
-    cur.execute("UPDATE users SET anketa_done=1,rp_nick=COALESCE(?,rp_nick) WHERE chat_id=? AND user_id=?", (nick, m.chat.id, t.id)); conn.commit()
-    await m.reply(f"🪽 Анкета {mention(t.id,t.full_name,nick)} принята.")
+    cid = m.chat.id; admins = await admin_ids(cid) or set()
+    cur.execute("SELECT user_id,tg_name,rp_nick,anketa_done,anketa_deadline FROM users WHERE chat_id=? AND left_chat=0 ORDER BY tg_name", (cid,))
+    done, wait = [], []; now = time.time()
+    for uid, name, nick, d, dl in cur.fetchall():
+        if uid in admins: continue
+        label = esc(nick or name) + (f" ({esc(name)})" if nick and nick != name else "")
+        if d: done.append(f"• {label}")
+        else: wait.append(f"• {label} — ещё {days_word(max(0, (dl - now) // DAY))}")
+    await reply_lines(m, f"📋 <b>Анкеты. Сдали ({len(done)}):</b>", done or ["—"])
+    await reply_lines(m, f"⏳ <b>Не сдали ({len(wait)}):</b>", wait or ["—"])
 @dp.message(Command("note", "заметка"))
 async def cmd_note(m: types.Message, cmd: CommandObject):
     if m.chat.type == "private" or not await is_admin(m.chat.id, m.from_user.id): return
-    t = reply_target(m)
-    if not t or not cmd.args: return await m.reply("Ответом + текст.")
-    ensure_user(m.chat.id, t); set_field(m.chat.id, t.id, "last_post_note", clip(cmd.args, 300)); await m.reply("📝 Записал.")
+    r = await resolve(m, cmd.args or "")
+    if not r: return
+    uid, _, text = r
+    if not text: return await m.reply("Ответом/@юзом + текст.")
+    set_field(m.chat.id, uid, "last_post_note", clip(text, 300)); await m.reply("📝 Записал.")
 
 # ---------- Отсрочка анкеты ----------
 # Игрок просит отсрочку -> бот призывает модеров -> модер кнопкой даёт или отказывает.
@@ -1264,112 +1657,191 @@ async def deferral_cb(c: types.CallbackQuery):
         await c.message.edit_text(f"🪽 {name_of(cid, uid)}, в отсрочке отказано. Решил: {who}. Сдавай анкету.")
     await c.answer()
 
-# ---------- Статы / топ / список ----------
-def rank_by(chat_id, uid, col):
-    cur.execute(f"SELECT COUNT(*)+1 FROM users WHERE chat_id=? AND left_chat=0 AND {col} > (SELECT {col} FROM users WHERE chat_id=? AND user_id=?)", (chat_id, chat_id, uid))
-    return cur.fetchone()[0]
-def gstat(chat_id, uid, game):
-    cur.execute("SELECT games,wins FROM game_stats WHERE chat_id=? AND user_id=? AND game=?", (chat_id, uid, game)); return cur.fetchone() or (0, 0)
-def game_stat_add(chat_id, uid, game, win):
-    cur.execute("INSERT OR IGNORE INTO game_stats(chat_id,user_id,game) VALUES(?,?,?)", (chat_id, uid, game))
-    cur.execute("UPDATE game_stats SET games=games+1, wins=wins+? WHERE chat_id=? AND user_id=? AND game=?", (1 if win else 0, chat_id, uid, game)); conn.commit()
-@dp.message(Command("stats", "статы", "me", "я"))
-async def cmd_stats(m: types.Message):
+# ---------- Статы / топ / список (по сообщениям) ----------
+def msg_counts(cid, uid):
+    """(сегодня, неделя, месяц, всего)."""
+    cur.execute("SELECT COALESCE(SUM(CASE WHEN day=? THEN cnt END),0),COALESCE(SUM(CASE WHEN day>=? THEN cnt END),0),COALESCE(SUM(CASE WHEN day>=? THEN cnt END),0),COALESCE(SUM(cnt),0) FROM msg_stats WHERE chat_id=? AND user_id=?",
+                (today_str(), week_start_str(), month_start_str(), cid, uid))
+    return cur.fetchone()
+def week_msgs_map(cid):
+    cur.execute("SELECT user_id,SUM(cnt) FROM msg_stats WHERE chat_id=? AND day>=? GROUP BY user_id", (cid, week_start_str())); return dict(cur.fetchall())
+def _period(arg):
+    a = (arg or "").strip().lower()
+    if a.startswith("н"): return "week"
+    if a.startswith("м"): return "month"
+    if a.startswith(("в", "a", "а")): return "all"
+    return "day"
+PERIOD_TITLE = {"day": "сегодня", "week": "за неделю", "month": "за месяц", "all": "за всё время"}
+@dp.message(Command("stats", "статы", "стата", "me", "я"))
+async def cmd_stats(m: types.Message, cmd: CommandObject = None):
     if m.chat.type == "private": return
-    t = reply_target(m) or m.from_user
-    ensure_user(m.chat.id, t); u = get_user(m.chat.id, t.id); now = time.time()
+    cid = m.chat.id; tid, _, _ = pick_target(m, (cmd.args if cmd else "") or "", True)
+    if tid == 0: return await m.reply(UNKNOWN_AT)
+    if tid is None: ensure_user(cid, m.from_user); tid = m.from_user.id
+    u = get_user(cid, tid)
+    if not u: return await m.reply(UNKNOWN_AT)
+    now = time.time(); mc = msg_counts(cid, tid)
     rest = f"до {datetime.datetime.fromtimestamp(u[4],MSK).strftime('%d.%m')}" if u[4] > now else "нет"
     anketa = "🪽 принята" if u[3] else f"🪽 ещё {days_word(max(0,(u[2]-now)//DAY))}"
-    gp, gw = game_totals(m.chat.id, t.id)
-    cur.execute("SELECT work_count,joined FROM users WHERE chat_id=? AND user_id=?", (m.chat.id, t.id)); wc, joined = cur.fetchone()
-    lines = [f"📊 <b>{mention(t.id,u[0],u[1])}</b>",
-             f"Анкета: {anketa}", f"Посты: {u[7]}/{POST_NORM} (№{rank_by(m.chat.id,t.id,'post_count')} в топе)",
-             f"Рест: {rest} · Варны: {count_warns(m.chat.id,t.id)}",
-             f"Баланс: {u[18]} 🦇 (№{rank_by(m.chat.id,t.id,'balance')} по богатству)",
-             f"Работал: {wc} раз · Игр: {gp} · Побед: {gw}" + (f" ({gw*100//gp}%)" if gp else "")]
-    det = []
-    for key, label in GAME_LABELS.items():
-        g_, w_ = gstat(m.chat.id, t.id, key)
-        if g_: det.append(f"{label} {w_}/{g_}")
-    cur.execute("SELECT games,wins FROM mafia_stats WHERE user_id=?", (t.id,)); mr = cur.fetchone()
-    if mr and mr[0]: det.append(f"🎭 мафия {mr[1]}/{mr[0]}")
-    if det: lines.append("Победы/игры: " + " · ".join(det))
-    if joined: lines.append(f"В беседе: {days_word((now - joined)//DAY)}")
-    await m.reply("\n".join(lines))
-
-GAME_LABELS = {"hangman": "🔤 виселица", "croc": "🐊 крокодил", "quiz": "🧠 викторина", "bunker": "☢️ бункер"}
-TOP_KINDS = {"posts": "📝 Посты", "balance": "💰 Баланс", "wins": "🏆 Победы", "mafia": "🎭 Мафия",
-             "hangman": "🔤 Виселица", "croc": "🐊 Крокодил", "quiz": "🧠 Викторина", "bunker": "☢️ Бункер"}
-TOP_ALIASES = {"посты": "posts", "постам": "posts", "баланс": "balance", "богатые": "balance", "логсы": "balance", "деньги": "balance",
-               "победы": "wins", "игры": "wins", "мафия": "mafia", "виселица": "hangman", "крокодил": "croc",
-               "викторина": "quiz", "бункер": "bunker"}
-def build_top(chat_id, kind):
-    now = time.time()
-    if kind == "posts":
-        cur.execute("SELECT user_id,post_count,rest_until,tag FROM users WHERE chat_id=? AND left_chat=0 ORDER BY post_count DESC LIMIT 10", (chat_id,))
-        rows = [(u, f"{p} постов", r, tg) for u, p, r, tg in cur.fetchall()]
-    elif kind == "balance":
-        cur.execute("SELECT user_id,balance,rest_until,tag FROM users WHERE chat_id=? AND left_chat=0 ORDER BY balance DESC LIMIT 10", (chat_id,))
-        rows = [(u, f"{b} 🦇", r, tg) for u, b, r, tg in cur.fetchall()]
-    elif kind == "mafia":
-        cur.execute("SELECT u.user_id,ms.wins,ms.games,u.rest_until,u.tag FROM users u JOIN mafia_stats ms ON ms.user_id=u.user_id WHERE u.chat_id=? AND u.left_chat=0 AND ms.games>0 ORDER BY ms.wins DESC,ms.games ASC LIMIT 10", (chat_id,))
-        rows = [(u, f"{w} побед из {g}", r, tg) for u, w, g, r, tg in cur.fetchall()]
-    elif kind == "wins":
-        cur.execute("SELECT u.user_id,COALESCE((SELECT SUM(wins) FROM game_stats g WHERE g.chat_id=u.chat_id AND g.user_id=u.user_id),0)+COALESCE((SELECT wins FROM mafia_stats m WHERE m.user_id=u.user_id),0) AS w,u.rest_until,u.tag FROM users u WHERE u.chat_id=? AND u.left_chat=0 ORDER BY w DESC LIMIT 10", (chat_id,))
-        rows = [(u, f"{w} побед", r, tg) for u, w, r, tg in cur.fetchall() if w > 0]
-    else:
-        cur.execute("SELECT u.user_id,g.wins,g.games,u.rest_until,u.tag FROM users u JOIN game_stats g ON g.chat_id=u.chat_id AND g.user_id=u.user_id WHERE u.chat_id=? AND u.left_chat=0 AND g.game=? AND g.games>0 ORDER BY g.wins DESC,g.games ASC LIMIT 10", (chat_id, kind))
-        rows = [(u, f"{w} побед из {g}", r, tg) for u, w, g, r, tg in cur.fetchall()]
-    if not rows: return f"🦇 <b>{TOP_KINDS[kind]}</b>\nПусто. Никто ещё не отметился."
-    medals = ["🥇", "🥈", "🥉"]
-    return f"🦇 <b>Топ: {TOP_KINDS[kind]}</b>\n" + "\n".join(
-        f"{medals[i] if i < 3 else str(i+1)+'.'} {name_of(chat_id,u)}{f' «{esc(tg)}»' if tg else ''}{' [РЕСТ]' if r > now else ''} — {val}"
-        for i, (u, val, r, tg) in enumerate(rows))
-def top_kb(active):
-    kb = InlineKeyboardBuilder()
-    for k, label in TOP_KINDS.items(): kb.button(text=("• " if k == active else "") + label, callback_data=f"top:{k}")
-    kb.adjust(2, 2, 2, 2); return kb.as_markup()
-@dp.message(Command("top", "топ", "топы"))
+    await m.reply(f"📊 <b>{mention(tid,u[0],u[1])}</b>\nАнкета: {anketa}\n"
+                  f"Сообщения: сегодня {mc[0]} · неделя {mc[1]}/{MSG_NORM_WEEK} · месяц {mc[2]} · всего {mc[3]}\n"
+                  f"Посты: {u[7]}/{POST_NORM}\nРест: {rest}\nВарны: {count_warns(cid,tid)}\nБаланс: {fmt_n(u[18])} 🦇")
+MEDALS = ["🥇", "🥈", "🥉"]
+def top_block(cid, title, rows, unit, subtitle="", me=None):
+    """rows: [(uid, значение, доп.текст)] — топ-10: подиум с полосами + список 4–10 цитатой. me=(место, uid, значение) — строка «ты», если ты вне топа."""
+    mx = max(rows[0][1], 1); out = [f"🏆 <b>{title}</b>"]
+    if subtitle: out.append(f"<i>{subtitle}</i>")
+    out.append(HR)
+    for i, (uid, val, extra) in enumerate(rows[:3]):
+        out += [f"{MEDALS[i]} <b>{plain_name(cid, uid)}</b>{extra}", f"      ┗ {bar(val, mx)}  <b>{fmt_n(val)}</b> {unit}"]
+    rest = [f"<b>{i}.</b> {plain_name(cid, uid)}{extra} — <b>{fmt_n(val)}</b>" for i, (uid, val, extra) in enumerate(rows[3:10], 4)]
+    if rest: out += ["", "<blockquote>" + "\n".join(rest) + "</blockquote>"]
+    if me: out += ["", f"👉 Ты на <b>{me[0]}</b> месте — <b>{fmt_n(me[2])}</b> {unit}"]
+    return "\n".join(out)
+def _extra(tag, rest, now): return (f" «{esc(tag)}»" if tag else "") + (" 🛌" if rest > now else "")
+def _my_place(rows_all, uid):
+    """rows_all: [(uid, значение, …)] целиком -> (место, uid, значение), если ты не попал в топ-10."""
+    for i, r in enumerate(rows_all, 1):
+        if r[0] == uid: return (i, uid, r[1]) if i > 10 else None
+    return None
+@dp.message(Command("top", "топ"))
 async def cmd_top(m: types.Message, cmd: CommandObject = None):
+    """топ дня / недели / месяца / вся — по сообщениям; топ постов — по постам; топ игр — отдельный игровой топ."""
     if m.chat.type == "private": return
-    kind = TOP_ALIASES.get(((cmd.args if cmd else "") or "").strip().lower().split(" ")[0], "posts")
-    await m.reply(build_top(m.chat.id, kind), reply_markup=top_kb(kind))
-@dp.callback_query(F.data.startswith("top:"))
-async def top_cb(c: types.CallbackQuery):
-    kind = c.data.split(":", 1)[1]
-    if kind not in TOP_KINDS: return await c.answer()
-    try: await c.message.edit_text(build_top(c.message.chat.id, kind), reply_markup=top_kb(kind))
-    except Exception: pass
-    await c.answer()
+    cid = m.chat.id; arg = ((cmd.args if cmd else "") or "").strip().lower(); now = time.time(); me = m.from_user.id
+    hint = "\n\n<i>топ дня · недели · месяца · вся · постов · игр</i>"
+    if arg.startswith(("игр", "мафи", "game")): return await cmd_gametop(m)
+    if arg.startswith("пост"):
+        cur.execute("SELECT user_id,post_count,rest_until,tag FROM users WHERE chat_id=? AND left_chat=0 AND post_count>0 ORDER BY post_count DESC", (cid,)); allr = cur.fetchall()
+        if not allr: return await m.reply("Постов пока нет." + hint)
+        return await m.reply(top_block(cid, "ТОП ПО ПОСТАМ", [(u, p, _extra(tg, r, now)) for u, p, r, tg in allr[:10]], "пост.", f"неделя · норма {POST_NORM}", _my_place(allr, me)) + hint)
+    per = _period(arg)
+    cond, par = {"day": ("AND s.day=?", [today_str()]), "week": ("AND s.day>=?", [week_start_str()]), "month": ("AND s.day>=?", [month_start_str()]), "all": ("", [])}[per]
+    cur.execute(f"SELECT s.user_id,SUM(s.cnt) AS c,u.rest_until,u.tag FROM msg_stats s JOIN users u ON u.chat_id=s.chat_id AND u.user_id=s.user_id WHERE s.chat_id=? AND u.left_chat=0 {cond} GROUP BY s.user_id ORDER BY c DESC", [cid] + par)
+    allr = cur.fetchall()
+    if not allr: return await m.reply("Пусто. Все молчат. Красота.")
+    await m.reply(top_block(cid, "ТОП ПО СООБЩЕНИЯМ", [(u, c, _extra(tg, r, now)) for u, c, r, tg in allr[:10]], "сообщ.", PERIOD_TITLE[per], _my_place(allr, me)) + hint)
+
+# ---------- Отдельный топ игр ----------
+def mafia_rank(wins):
+    for lim, name in ((50, "👑 Легенда"), (25, "🎖 Мастер"), (10, "🎯 Хитрец"), (3, "🎲 Игрок")):
+        if wins >= lim: return name
+    return "🌱 Новичок"
+@dp.message(Command("gametop", "игротоп", "гтоп", "топигр"))
+async def cmd_gametop(m: types.Message, cmd: CommandObject = None):
+    """Игровой топ беседы: сейчас — мафия (по победам, затем по проценту побед)."""
+    if m.chat.type == "private": return
+    cid = m.chat.id; me = m.from_user.id
+    cur.execute("SELECT s.user_id,s.games,s.wins FROM mafia_stats s JOIN users u ON u.user_id=s.user_id AND u.chat_id=? AND u.left_chat=0 WHERE s.games>0 ORDER BY s.wins DESC, (1.0*s.wins/s.games) DESC, s.games ASC", (cid,))
+    allr = cur.fetchall()
+    if not allr: return await m.reply("🎮 <b>ИГРОВОЙ ТОП</b>\n" + HR + "\nВ игры ещё никто не играл. Начни: «мафия создать».")
+    out = ["🎮 <b>ИГРОВОЙ ТОП</b>", "<i>🎭 Мафия · по победам</i>", HR]
+    mx = max(allr[0][2], 1)
+    for i, (uid, g, w) in enumerate(allr[:3]):
+        out += [f"{MEDALS[i]} <b>{plain_name(cid, uid)}</b>  ·  {mafia_rank(w)}", f"      ┗ {bar(w, mx)}  <b>{w}</b> поб. из {g}  ·  {round(100 * w / g)}%"]
+    rest = [f"<b>{i}.</b> {plain_name(cid, uid)} — <b>{w}</b> поб. · {g} игр · {round(100 * w / g)}%" for i, (uid, g, w) in enumerate(allr[3:10], 4)]
+    if rest: out += ["", "<blockquote>" + "\n".join(rest) + "</blockquote>"]
+    place = next((i for i, r in enumerate(allr, 1) if r[0] == me), None)
+    if place: out += ["", f"👉 Ты на <b>{place}</b> месте — {allr[place-1][2]} поб. из {allr[place-1][1]}"]
+    out += ["", f"<i>Играть: «мафия создать» · {MAFIA_MIN}–{MAFIA_MAX} игроков</i>"]
+    await m.reply("\n".join(out))
 @dp.message(Command("list", "список"))
-async def cmd_list(m: types.Message):
+async def cmd_list(m: types.Message, cmd: CommandObject = None):
     if m.chat.type == "private" or not await is_admin(m.chat.id, m.from_user.id): return
+    if ((cmd.args if cmd else "") or "").strip().lower().startswith("анкет"): return await cmd_anketas(m)
+    wm = week_msgs_map(m.chat.id)
     cur.execute("SELECT user_id,tg_name,rp_nick,anketa_done,post_count,rest_until FROM users WHERE chat_id=? AND left_chat=0", (m.chat.id,))
     rows = cur.fetchall(); now = time.time()
     if not rows: return await m.reply("Пусто.")
-    lines = [f"• {mention(u,n,nick)} — посты {p}/{POST_NORM}, {'🛌' if r>now else ''}{'📋' if not d else ''}" for u, n, nick, d, p, r in rows]
+    lines = [f"• {mention(u,n,nick)} — посты {p}/{POST_NORM}, сообщ. {wm.get(u,0)}/{MSG_NORM_WEEK}, {'🛌' if r>now else ''}{'📋' if not d else ''}" for u, n, nick, d, p, r in rows]
     chunk = ""
     for line in lines:                        # режем по строкам, чтобы не ломать HTML-теги
         if len(chunk) + len(line) > 3500: await m.answer(chunk); chunk = ""
         chunk += line + "\n"
     if chunk: await m.answer(chunk)
 
-# ---------- РП-действия ----------
+# ---------- РП-действия: базовые + личные ----------
 RP_ACTIONS = {"обнять":"обнял","поцеловать":"поцеловал","погладить":"погладил","приобнять":"приобнял","пожать_руку":"пожал руку","дать_пять":"дал пять","поддержать":"поддержал","покормить":"покормил","укрыть_пледом":"укрыл пледом","поклониться":"поклонился","станцевать":"потанцевал с","спеть":"спел с","помолиться":"ушёл на исповедь с","проклясть":"проклял","благословить":"благословил","бездна":"отправил в бездну","похитить":"похитил","съесть":"съел","трахнуть":"трахнул","выебать":"выебал"}
+def custom_list(cid, uid):
+    cur.execute("SELECT id,name,emoji,text FROM custom_rpd WHERE chat_id=? AND user_id=? ORDER BY id", (cid, uid)); return cur.fetchall()
+def find_action(cid, uid, args):
+    """Личная рпд (приоритет) или базовая. -> (вид, название, эмодзи, текст, остаток аргументов) или None."""
+    low = (args or "").lower().strip(); best = None
+    for _, name, emoji, text in custom_list(cid, uid):
+        if low == name or low.startswith(name + " "):
+            if best is None or len(name) > len(best[1]): best = ("c", name, emoji, text, args.strip()[len(name):].strip())
+    if best: return best
+    for key in sorted(RP_ACTIONS, key=len, reverse=True):
+        for form in {key, key.replace("_", " ")}:
+            if low == form or low.startswith(form + " "): return ("b", key, "🪽", RP_ACTIONS[key], args.strip()[len(form):].strip())
+    return None
+def base_rpd_text():
+    return "🪽 <b>Базовые рпд:</b>\n" + ", ".join(sorted(k.replace("_", " ") for k in RP_ACTIONS))
+
+RPD_HELP = ("🌟 <b>Личные рпд</b> — для всех (до " + str(RPD_MAX) + " штук).\n"
+            "Создать: <code>+рпд [название] / [эмодзи] / [текст рп]</code>\n"
+            "Пример: <code>+рпд показать язык / 😛 / показал язык</code>\n"
+            "В тексте: %user% — кто делает, %target% — на кого направлено.\n"
+            "Список: «рпд список» (пришлю в личку). Удалить: <code>-рпд [номер или название]</code>")
 @dp.message(Command("рпд"))
 async def rpd(m: types.Message, cmd: CommandObject):
-    if m.chat.type == "private" or not cmd.args: return
-    parts = cmd.args.split(maxsplit=1); act = parts[0].lower(); rest = parts[1] if len(parts) > 1 else ""
-    if act not in RP_ACTIONS: return await m.reply("Не знаю такого действия.")
-    if m.reply_to_message: t = m.reply_to_message.from_user
-    elif rest.strip().isdigit():
-        try: t = (await bot.get_chat_member(m.chat.id, int(rest.strip()))).user
-        except Exception: return await m.reply("Кого?")
-    else: return await m.reply("Ответом или по ID.")
-    if t.id == m.from_user.id: return await m.reply("Себя? Серьёзно?")
-    u = get_user(m.chat.id, t.id)
-    if u and not u[17]: return await m.reply("🪽 У него РП выключено. Уважай.")
-    await m.reply(f"🪽 {rp_name(m.chat.id,m.from_user)} {RP_ACTIONS[act]} {rp_name(m.chat.id,t)}")
+    if m.chat.type == "private": return
+    cid, me = m.chat.id, m.from_user; args = (cmd.args or "").strip()
+    ensure_user(cid, me)
+    if not args: return await m.reply(base_rpd_text() + "\n\nИспользование: «обнять @ник» или «обнять» ответом на сообщение — слово «рпд» не нужно.\n\n" + RPD_HELP)
+    sub, _, tail = args.partition(" "); sl = sub.lower(); tail = tail.strip()
+    if sl == "создать":
+        parts = [p.strip() for p in tail.split("/", 2)]
+        if len(parts) < 3 or not all(parts): return await m.reply("Формат: <code>+рпд [название] / [эмодзи] / [текст рп]</code>\nПример: <code>+рпд показать язык / 😛 / показал язык</code>")
+        name, emoji, text = parts[0].lower(), parts[1], parts[2]
+        if len(name) > 40 or len(text) > 200: return await m.reply("Название — до 40 символов, текст — до 200.")
+        if not EMOJI_RE.search(emoji) or len(emoji) > 12: return await m.reply("Вторым пунктом нужен эмодзи.")
+        if name in RP_ACTIONS or name.replace(" ", "_") in RP_ACTIONS: return await m.reply("Такая базовая рпд уже есть. Придумай другое название.")
+        mine = custom_list(cid, me.id)
+        if any(n == name for _, n, _, _ in mine): return await m.reply("У тебя уже есть рпд с таким названием.")
+        if len(mine) >= RPD_MAX: return await m.reply(f"Лимит {RPD_MAX} рпд. Удали лишнее: «-рпд [номер или название]».")
+        cur.execute("INSERT INTO custom_rpd(chat_id,user_id,name,emoji,text) VALUES(?,?,?,?,?)", (cid, me.id, name, emoji, text)); conn.commit()
+        return await m.reply(f"🌟 Рпд «{esc(name)}» создана ({len(mine)+1}/{RPD_MAX}). Использовать: «{esc(name)}» + цель (слово «рпд» не нужно).")
+    if sl == "удалить":
+        mine = custom_list(cid, me.id)
+        if not tail: return await m.reply("Что удалить? <code>-рпд [номер или название]</code>")
+        row = mine[int(tail) - 1] if tail.isdigit() and 1 <= int(tail) <= len(mine) else next((r for r in mine if r[1] == tail.lower()), None)
+        if not row: return await m.reply("Не нашёл такую рпд. Номера — в «рпд список».")
+        cur.execute("DELETE FROM custom_rpd WHERE id=?", (row[0],)); conn.commit()
+        return await m.reply(f"🪽 Рпд «{esc(row[1])}» удалена.")
+    if sl in ("список", "лист", "list"):
+        lines = [base_rpd_text()]; mine = custom_list(cid, me.id)
+        if mine: lines += ["", f"🌟 <b>Твои рпд ({len(mine)}/{RPD_MAX}):</b>"] + [f"{i}. {esc(e)} {esc(n)} — {esc(t)}" for i, (_, n, e, t) in enumerate(mine, 1)]
+        else: lines += ["", "У тебя пока нет личных рпд.", RPD_HELP]
+        try: await send_chunks(me.id, "\n".join(lines)); return await m.reply("📬 Список отправил тебе в личные сообщения.")
+        except Exception:
+            return await link_button(m, "", "📬 Открыть ЛС с ботом", "start", "Я не могу писать первым. Нажми кнопку, запусти бота и повтори «рпд список».")
+    act = find_action(cid, me.id, args)
+    if not act: return await m.reply("Не знаю такого действия. «рпд» — список базовых.")
+    kind, name, emoji, text, rest = act
+    t_uid = t_name = None
+    if rest.strip().isdigit() and len(rest.strip()) >= 6 and not m.reply_to_message:
+        t_uid = int(rest.strip()); t_name = ""
+    else:
+        t_uid, t_name, _ = pick_target(m, rest, True)
+        if t_uid == 0: return await m.reply(UNKNOWN_AT)
+    needs_target = kind == "b" or "%target%" in text
+    if t_uid is None and needs_target: return await m.reply("Ответом на сообщение, @юзернеймом или по ID.")
+    if t_uid == me.id and kind == "b": return await m.reply("Себя? Серьёзно?")
+    if t_uid:
+        u = get_user(cid, t_uid)
+        if u and not u[17]: return await m.reply("🪽 У него РП выключено. Уважай.")
+    user_l = rp_name(cid, me); target_l = rp_name_id(cid, t_uid, t_name) if t_uid else ""
+    if kind == "b": out = f"🪽 {user_l} {text} {target_l}"
+    else:
+        body = esc(text)
+        if "%user%" not in body: body = "%user% " + body
+        if t_uid and "%target%" not in body: body += " %target%"
+        out = f"{esc(emoji)} " + body.replace("%user%", user_l).replace("%target%", target_l)
+    if t_uid and t_uid != me.id:
+        old, new = bond_add(cid, me.id, t_uid, 1, daily_cap=5)
+        if bond_level(new) > bond_level(old): out += f"\n💞 Новый уровень отношений: {bond_label(new)}"
+    await m.reply(out)
 @dp.message(Command("рп_нет"))
 async def rp_off(m: types.Message):
     if m.chat.type == "private": return
@@ -1379,32 +1851,21 @@ async def rp_on(m: types.Message):
     if m.chat.type == "private": return
     ensure_user(m.chat.id, m.from_user); set_field(m.chat.id, m.from_user.id, "rp_enabled", 1); await m.reply("🐰 РП включено. Можете.")
 
-# ---------- Шёпот (текст видит только адресат и отправитель) ----------
-WHISPERS = {}
 @dp.message(Command("whisper", "шёпот", "шепот"))
 async def whisper(m: types.Message, cmd: CommandObject):
     if m.chat.type == "private" or not cmd.args: return
-    if m.reply_to_message: t, text = m.reply_to_message.from_user, cmd.args
-    else:
-        p = cmd.args.split(maxsplit=1)
-        if len(p) < 2 or not p[0].isdigit(): return await m.reply("Ответом: шёпот текст. Или: шёпот ID текст.")
-        try: t = (await bot.get_chat_member(m.chat.id, int(p[0]))).user
-        except Exception: return await m.reply("Кого?")
-        text = p[1]
-    if t.is_bot or t.id == m.from_user.id: return await m.reply("Некому шептать.")
+    r = await resolve(m, cmd.args)
+    if not r: return
+    tid, tname, text = r; text = text.strip()
+    if tid == m.from_user.id or tid == bot.id: return await m.reply("Некому шептать.")
+    if not text: return await m.reply("Что шептать? «шёпот @ник текст» или ответом.")
     if len(text) > 190: return await m.reply("Максимум 190 символов.")
     if len(WHISPERS) > 500: WHISPERS.pop(next(iter(WHISPERS)))
-    tok = secrets.token_hex(4); WHISPERS[tok] = (m.from_user.id, t.id, text)
+    tok = secrets.token_hex(4); WHISPERS[tok] = (m.from_user.id, tid, text)
     try: await m.delete()
     except Exception: pass
     kb = InlineKeyboardBuilder(); kb.button(text="🪽 Прочитать", callback_data=f"wh_{tok}")
-    await m.answer(f"🪽 {mention(m.from_user.id,m.from_user.full_name)} шепчет {mention(t.id,t.full_name)}…", reply_markup=kb.as_markup())
-@dp.callback_query(F.data.startswith("wh_"))
-async def whisper_cb(c: types.CallbackQuery):
-    w = WHISPERS.get(c.data[3:])
-    if not w: return await c.answer("Шёпот забыт (бот перезапускался).", show_alert=True)
-    if c.from_user.id not in (w[0], w[1]): return await c.answer("Это не тебе.", show_alert=True)
-    await c.answer(w[2], show_alert=True)
+    await m.answer(f"🪽 {mention(m.from_user.id,m.from_user.full_name)} шепчет {mention(tid,tname)}…", reply_markup=kb.as_markup())
 
 @dp.message(Command("report", "репорт"))
 async def report_reply(m: types.Message):
@@ -1414,45 +1875,76 @@ async def report_reply(m: types.Message):
 
 # ---------- Сетка / глобан (хранится в БД) ----------
 GRID = {r[0] for r in cur.execute("SELECT chat_id FROM grid")}
+async def chat_title(cid):
+    try: return (await bot.get_chat(cid)).title or str(cid)
+    except Exception: return str(cid)
 @dp.message(Command("grid", "сетка"))
 async def cmd_grid(m: types.Message, cmd: CommandObject):
+    """сетка <id…> — добавить беседы; в беседе без аргументов — добавить её; в ЛС без аргументов — показать список."""
     if m.from_user.id != OWNER_ID: return
-    if not cmd.args: return await m.reply("ID чатов через пробел.")
-    for x in cmd.args.split():
-        if x.lstrip("-").isdigit():
-            GRID.add(int(x)); cur.execute("INSERT OR IGNORE INTO grid(chat_id) VALUES(?)", (int(x),))
-    conn.commit(); await m.reply(f"🦇 Сетка: {len(GRID)} чатов.")
+    ids = [x for x in (cmd.args or "").split() if x.lstrip("-").isdigit()]
+    if not ids and m.chat.type != "private": ids = [str(m.chat.id)]
+    for x in ids:
+        GRID.add(int(x)); cur.execute("INSERT OR IGNORE INTO grid(chat_id) VALUES(?)", (int(x),))
+    conn.commit()
+    mc = main_chat(); lines = [f"{'⭐' if c == mc else '▫️'} {esc(await chat_title(c))} <code>{c}</code>" for c in sorted(GRID)]
+    await m.reply(f"🦇 <b>Сетка: {len(GRID)}</b>\n" + ("\n".join(lines) or "—") + "\n\n<i>Выбрать главную беседу: «главная»</i>")
+@dp.message(Command("main", "главная", "главная_беседа", "основная"))
+async def cmd_main(m: types.Message, cmd: CommandObject = None):
+    """главная — выбрать главную беседу сетки кнопкой; «главная тут» — эта беседа; «главная <id>» — по ID; «главная сброс» — снять. Только владелец."""
+    if not m.from_user or m.from_user.id != OWNER_ID: return
+    a = ((cmd.args if cmd else "") or "").strip().lower()
+    if a in ("сброс", "снять", "off", "0"):
+        set_main_chat(0); return await m.reply("🦇 Главная беседа снята: все беседы сетки снова равны, бот говорит везде.")
+    target = None
+    if a in ("тут", "здесь", "эта", "эту", "here") and m.chat.type != "private": target = m.chat.id
+    elif a.lstrip("-").isdigit(): target = int(a)
+    if target is not None:
+        GRID.add(target); cur.execute("INSERT OR IGNORE INTO grid(chat_id) VALUES(?)", (target,)); conn.commit(); set_main_chat(target)
+        return await m.reply(f"⭐ Главная беседа сетки: <b>{esc(await chat_title(target))}</b>\nТут засчитываются «#» посты. В остальных беседах сетки ({max(0, len(GRID) - 1)}) бот молчит и умеет только банить.")
+    chats = set(GRID)
+    if m.chat.type != "private": chats.add(m.chat.id)
+    if not chats: return await m.reply("🦇 Сетка пуста. Добавь беседы: «сетка» в беседе или «сетка <id>».")
+    kb = InlineKeyboardBuilder(); mc = main_chat()
+    for c in sorted(chats): kb.button(text=("⭐ " if c == mc else "") + (await chat_title(c))[:40], callback_data=f"gm_{c}")
+    if mc: kb.button(text="🚫 Снять главную", callback_data="gm_0")
+    kb.adjust(1)
+    await m.reply("⭐ <b>Главная беседа сетки</b>\nВ ней засчитываются «#» посты. В остальных беседах сетки бот молчит и умеет только банить.\nВыбери:", reply_markup=kb.as_markup())
+@dp.callback_query(F.data.regexp(r"^gm_-?\d+$"))
+async def main_cb(c: types.CallbackQuery):
+    if c.from_user.id != OWNER_ID: return await c.answer("Это решает создатель.", show_alert=True)
+    cid = int(c.data[3:])
+    if cid:
+        GRID.add(cid); cur.execute("INSERT OR IGNORE INTO grid(chat_id) VALUES(?)", (cid,)); conn.commit()
+    set_main_chat(cid)
+    txt = f"⭐ Главная беседа сетки: <b>{esc(await chat_title(cid))}</b>\nВ остальных беседах бот молчит и умеет только банить." if cid else "🦇 Главная беседа снята: бот говорит везде."
+    try: await c.message.edit_text(txt)
+    except Exception: pass
+    await c.answer("Готово")
 @dp.message(Command("globalban", "глобан"))
-async def cmd_globalban(m: types.Message):
+async def cmd_globalban(m: types.Message, cmd: CommandObject = None):
     if m.from_user.id != OWNER_ID: return
-    t = reply_target(m)
-    if not t: return await m.reply("Ответом.")
+    r = await resolve(m, (cmd.args if cmd else "") or "")
+    if not r: return
     for cid in GRID | {m.chat.id}:
-        try: await bot.ban_chat_member(cid, t.id)
+        try: await bot.ban_chat_member(cid, r[0])
         except Exception: pass
-    await m.reply(f"🦇 {mention(t.id,t.full_name)} забанен по всей сетке.")
+    await m.reply(f"🦇 {mention(r[0],r[1])} забанен по всей сетке.")
 @dp.message(Command("globalunban", "глоразбан"))
-async def cmd_globalunban(m: types.Message):
+async def cmd_globalunban(m: types.Message, cmd: CommandObject = None):
     if m.from_user.id != OWNER_ID: return
-    t = reply_target(m)
-    if not t: return await m.reply("Ответом.")
+    r = await resolve(m, (cmd.args if cmd else "") or "")
+    if not r: return
     for cid in GRID | {m.chat.id}:
-        try: await bot.unban_chat_member(cid, t.id, only_if_banned=True)
+        try: await bot.unban_chat_member(cid, r[0], only_if_banned=True)
         except Exception: pass
-    await m.reply(f"🐰 {mention(t.id,t.full_name)} разбанен по всей сетке.")
+    await m.reply(f"🐰 {mention(r[0],r[1])} разбанен по всей сетке.")
 
 # ---------- Экономика / казино ----------
 @dp.message(Command("balance", "баланс", "логсы"))
 async def cmd_balance(m: types.Message):
     if m.chat.type == "private": return
-    t = reply_target(m) or m.from_user; ensure_user(m.chat.id, t)
-    bal = get_user(m.chat.id, t.id)[18]; me = t.id == m.from_user.id
-    cur.execute("SELECT last_daily,last_work FROM users WHERE chat_id=? AND user_id=?", (m.chat.id, t.id)); ld, lw = cur.fetchone(); now = time.time()
-    txt = f"🦇 {'Баланс' if me else 'Баланс ' + name_of(m.chat.id, t.id)}: <b>{bal}</b> логсов. Место в топе богатых: №{rank_by(m.chat.id, t.id, 'balance')}."
-    if me:
-        dl = DAY - (now - (ld or 0)); wl = WORK_COOLDOWN_MIN * 60 - (now - (lw or 0))
-        txt += f"\n🎁 Дейли: {'можно забрать' if dl <= 0 else 'через ' + fmt_dur(dl)} · 💼 Работа: {'можно' if wl <= 0 else 'через ' + fmt_dur(wl)}"
-    await m.reply(txt)
+    ensure_user(m.chat.id, m.from_user); await m.reply(f"🦇 Баланс: {get_user(m.chat.id,m.from_user.id)[18]} логсов.")
 @dp.message(Command("daily", "дейли"))
 async def cmd_daily(m: types.Message):
     if m.chat.type == "private": return
@@ -1466,17 +1958,19 @@ async def cmd_daily(m: types.Message):
 @dp.message(Command("transfer", "перевод", "передать"))
 async def cmd_transfer(m: types.Message, cmd: CommandObject):
     if m.chat.type == "private": return
-    t = reply_target(m)
-    if not t: return await m.reply("Ответом на сообщение игрока и суммой.")
-    if t.id == m.from_user.id: return await m.reply("Себе — смысла нет.")
-    try: amt = int(cmd.args or 0)
+    r = await resolve(m, cmd.args or "")
+    if not r: return
+    tid, tname, rest = r
+    if tid == m.from_user.id: return await m.reply("Себе — смысла нет.")
+    try: amt = int((rest or "0").split()[0])
     except ValueError: return await m.reply("Сумма — числом.")
     if amt < 1: return await m.reply("Сумма больше нуля.")
-    ensure_user(m.chat.id, m.from_user); ensure_user(m.chat.id, t)
+    ensure_user(m.chat.id, m.from_user)
+    if not get_user(m.chat.id, tid): return await m.reply(UNKNOWN_AT)
     if get_user(m.chat.id, m.from_user.id)[18] < amt: return await m.reply("Недостаточно.")
     fee = amt // 20
-    add_logs(m.chat.id, m.from_user.id, -amt); add_logs(m.chat.id, t.id, amt - fee)
-    await m.reply(f"🪽 {mention(m.from_user.id,m.from_user.full_name)} перевёл {amt} логсов {mention(t.id,t.full_name)} (комиссия {fee}).")
+    add_logs(m.chat.id, m.from_user.id, -amt); add_logs(m.chat.id, tid, amt - fee)
+    await m.reply(f"🪽 {mention(m.from_user.id,m.from_user.full_name)} перевёл {amt} логсов {mention(tid,tname)} (комиссия {fee}).")
 @dp.message(Command("casino", "казино"))
 async def cmd_casino(m: types.Message):
     await m.reply("🦇 <b>Казино Логоса:</b>\nслоты 500 · рулетка 500 красное · монетка 500 орёл · кости 500 7\nРулетка: красное/чёрное/чёт/нечет/число 0–36.\nМин. 100, макс. 10000.")
@@ -1551,63 +2045,51 @@ async def cmd_dice(m: types.Message, cmd: CommandObject):
     await m.reply(f"🪽 Кости: {total}. {'Выигрыш '+str(win) if win else 'Проиграл.'}")
 
 # ---------- Работа / достижения / награды ----------
-# название: (эмодзи, мин, макс, шанс провала %, что случилось при провале)
-JOBS = {
-    "кофейня":          ("☕", 30, 60, 0,  ""),
-    "такси":            ("🚕", 35, 75, 5,  "клиент сбежал, не заплатив"),
-    "кулинария":        ("🍳", 35, 70, 5,  "пригорело всё, включая репутацию"),
-    "образование":      ("📚", 40, 70, 0,  ""),
-    "фотография":       ("📷", 40, 80, 10, "карта памяти сдохла"),
-    "дизайн":           ("🎨", 45, 85, 10, "заказчик сказал «сделайте красиво» и исчез"),
-    "журналистика":     ("📰", 45, 85, 10, "статью не взяли"),
-    "музыка":           ("🎸", 40, 90, 15, "зал был пуст, гонорара нет"),
-    "спорт":            ("🏋️", 50, 90, 10, "растяжение. Лечение за твой счёт"),
-    "стриминг":         ("🎮", 20, 130, 25, "стрим на 0 зрителей"),
-    "медицина":         ("💉", 60, 100, 5, "дежурство впустую"),
-    "право":            ("⚖️", 60, 110, 10, "дело проиграно"),
-    "программирование": ("💻", 60, 110, 10, "прод упал. Премии нет"),
-    "наука":            ("🔬", 55, 105, 15, "эксперимент взорвался"),
-    "бизнес":           ("📈", 40, 160, 30, "сделка сорвалась"),
-    "космос":           ("🚀", 80, 150, 20, "запуск отложили"),
-    "хакерство":        ("🕶", 70, 160, 35, "засекли. Штраф"),
-    "криминал":         ("🔫", 80, 200, 45, "поймали. Штраф"),
-    "логос-культ":      ("🦇", 30, 100, 10, "Логос не одобрил. Мне лень объяснять"),
-    "мафия":            ("🎩", 90, 180, 35, "семья недовольна. Штраф"),
-}
-def find_job(q):
-    q = (q or "").strip().lower().replace("ё", "е")
-    if not q: return None
-    for n in JOBS:
-        if n.replace("ё", "е") == q: return n
-    for n in JOBS:
-        if n.replace("ё", "е").startswith(q): return n
-    return None
-@dp.message(Command("jobs", "работы", "профессии"))
-async def cmd_jobs(m: types.Message):
-    lines = [f"{e} <b>{n}</b> — {lo}–{hi} логсов" + (f" · риск {f}%" if f else "") for n, (e, lo, hi, f, _) in JOBS.items()]
-    await m.reply("💼 <b>Работы Логоса</b> (раз в " + str(WORK_COOLDOWN_MIN) + " мин):\n" + "\n".join(lines) +
-                  "\n\nУстроиться: «логос работа кофейня». Без названия — случайная. Чем больше платят, тем выше риск остаться ни с чем.")
-@dp.message(F.text.regexp(r"(?i)^\s*(?:логос|лог)[\s,:;]+какие\s+(?:есть\s+)?(?:работы|профессии)"))
-async def jobs_phrase(m: types.Message): await cmd_jobs(m)
-@dp.message(Command("work", "работать", "работа"))
-async def cmd_work(m: types.Message, cmd: CommandObject = None):
+# работа: (мин, макс, шанс провала). Выбрать: «устроиться на работу», работать: «работать» (раз в WORK_COOLDOWN_MIN минут)
+JOBS = {"кофейня": (30, 50, 0), "такси": (35, 60, 0), "кулинария": (35, 60, 0), "образование": (40, 65, 0), "фотография": (40, 70, 0),
+        "стриминг": (35, 90, 0.1), "музыка": (40, 80, 0.05), "спорт": (45, 75, 0), "дизайн": (50, 85, 0), "журналистика": (50, 85, 0),
+        "программирование": (60, 100, 0), "медицина": (60, 100, 0), "право": (65, 110, 0), "наука": (65, 110, 0), "бизнес": (70, 125, 0.1),
+        "хакерство": (80, 140, 0.15), "космос": (90, 150, 0.05), "логос-культ": (50, 200, 0.2), "криминал": (100, 200, 0.3), "мафия": (90, 180, 0.25)}
+JOB_LIST = list(JOBS)
+def job_card(name):
+    lo, hi, risk = JOBS[name]; return f"{name}: {lo}–{hi}" + (f", риск {int(risk*100)}%" if risk else "")
+@dp.message(Command("job", "устроиться", "профессии"))
+async def cmd_job(m: types.Message, cmd: CommandObject = None):
     if m.chat.type == "private": return
-    ensure_user(m.chat.id, m.from_user)
-    arg = (cmd.args if cmd else "") or ""
-    job = find_job(arg) if arg.strip() else random.choice(list(JOBS))
-    if not job: return await m.reply("🦇 Такой работы нет. Список: «логос работы».")
-    cur.execute("SELECT last_work FROM users WHERE chat_id=? AND user_id=?", (m.chat.id, m.from_user.id)); last = cur.fetchone()[0] or 0
-    left = WORK_COOLDOWN_MIN * 60 - (time.time() - last)
-    if left > 0: return await m.reply(f"🦇 Ты уже устал. Отдыхай ещё {fmt_dur(left)}.")
-    e, lo, hi, fail, fail_text = JOBS[job]
-    set_field(m.chat.id, m.from_user.id, "last_work", time.time())
-    cur.execute("UPDATE users SET work_count=work_count+1 WHERE chat_id=? AND user_id=?", (m.chat.id, m.from_user.id)); conn.commit()
-    if fail and random.random() * 100 < fail:
-        bal = get_user(m.chat.id, m.from_user.id)[18]; fine = min(bal, lo // 2) if "Штраф" in fail_text else 0
-        if fine: add_logs(m.chat.id, m.from_user.id, -fine)
-        return await m.reply(f"{e} «{job}»: {fail_text}." + (f" −{fine} логсов." if fine else " Заработка нет.") + " Бывает.")
-    earned = random.randint(lo, hi); add_logs(m.chat.id, m.from_user.id, earned)
-    await m.reply(f"{e} Ты поработал в «{job}». Заработал {earned} логсов. Не благодари.")
+    cid, uid = m.chat.id, m.from_user.id; ensure_user(cid, m.from_user)
+    arg = re.sub(r"^(?:на\s+работу\s*)?(?:в\s+|на\s+)?", "", ((cmd.args if cmd else "") or "").strip().lower()).strip()
+    if arg in JOBS:
+        set_field(cid, uid, "job", arg); return await m.reply(f"💼 Ты устроился: <b>{esc(arg)}</b>.\nЗарплата за смену: {JOBS[arg][0]}–{JOBS[arg][1]} логсов. Работать: «работать» (раз в {WORK_COOLDOWN_MIN} мин).")
+    kb = InlineKeyboardBuilder()
+    for i, j in enumerate(JOB_LIST): kb.button(text=j, callback_data=f"jb_{uid}_{i}")
+    kb.adjust(2)
+    await m.reply("💼 <b>Выбери работу</b> (можно сменить в любой момент):\n" + "\n".join(job_card(j) for j in JOB_LIST), reply_markup=kb.as_markup())
+@dp.callback_query(F.data.regexp(r"^jb_\d+_\d+$"))
+async def job_cb(c: types.CallbackQuery):
+    _, uid, idx = c.data.split("_"); uid, idx = int(uid), int(idx)
+    if c.from_user.id != uid: return await c.answer("Это не твой выбор.", show_alert=True)
+    if idx >= len(JOB_LIST): return await c.answer()
+    name = JOB_LIST[idx]; ensure_user(c.message.chat.id, c.from_user); set_field(c.message.chat.id, uid, "job", name)
+    await c.message.edit_text(f"💼 {mention(uid, c.from_user.full_name)} устроился: <b>{esc(name)}</b> ({JOBS[name][0]}–{JOBS[name][1]} за смену). Работать: «работать».")
+    await c.answer()
+@dp.message(Command("quit_job", "уволиться"))
+async def cmd_quit_job(m: types.Message):
+    if m.chat.type == "private": return
+    ensure_user(m.chat.id, m.from_user); set_field(m.chat.id, m.from_user.id, "job", ""); await m.reply("💼 Уволился. Свобода. Нищета. Выбирай.")
+@dp.message(Command("work", "работать", "работа", "смена"))
+async def cmd_work(m: types.Message):
+    if m.chat.type == "private": return
+    cid, uid = m.chat.id, m.from_user.id; ensure_user(cid, m.from_user)
+    cur.execute("SELECT job,last_work FROM users WHERE chat_id=? AND user_id=?", (cid, uid)); job, last = cur.fetchone()
+    if job not in JOBS: return await m.reply("💼 Ты безработный. Сначала: «устроиться на работу».")
+    left = WORK_COOLDOWN_MIN*60 - (time.time() - (last or 0))
+    if left > 0: return await m.reply(f"💼 Смена закончилась. Отдохни ещё {fmt_dur(left)}.")
+    lo, hi, risk = JOBS[job]; set_field(cid, uid, "last_work", time.time())
+    if risk and random.random() < risk:
+        fine = min(get_user(cid, uid)[18], lo // 2); add_logs(cid, uid, -fine)
+        return await m.reply(f"🦇 Смена в «{esc(job)}» провалилась. Штраф {fine} логсов. Не благодари.")
+    earned = random.randint(lo, hi); add_logs(cid, uid, earned)
+    await m.reply(f"🦇 Ты поработал в «{esc(job)}». Заработал {earned} логсов. Не благодари.")
 @dp.message(Command("achieve", "достижения"))
 async def cmd_achieve(m: types.Message):
     if m.chat.type == "private": return
@@ -1626,6 +2108,19 @@ async def cmd_award(m: types.Message, cmd: CommandObject):
     if uid is None or not text: return await m.reply("Кого и чем: «наградить @ник секси» или ответом на сообщение.")
     cur.execute("INSERT INTO awards(chat_id,user_id,name,issued_by,issued_at) VALUES(?,?,?,?,?)", (m.chat.id, uid, text, m.from_user.id, time.time())); conn.commit()
     await m.reply(f"🪽 {mention(uid, name)} награждён: {esc(text)}.")
+
+# ---------- Игры (мини-игры в работе; мафия — полноценная, ниже) ----------
+GAME_WIP = "🚧 Мини-игры в работе. Скоро. Пока доступна только мафия: «мафия создать»."
+@dp.message(Command("game", "игра"))
+async def cmd_game(m: types.Message, cmd: CommandObject):
+    if m.chat.type == "private": return
+    await m.reply(GAME_WIP)
+@dp.message(Command("bunker", "бункер"))
+async def cmd_bunker(m: types.Message): await m.reply("🚧 Бункер в работе. " + GAME_WIP)
+@dp.message(Command("crocodile", "крокодил"))
+async def cmd_crocodile(m: types.Message): await m.reply("🚧 Крокодил в работе. " + GAME_WIP)
+@dp.message(Command("quiz", "викторина"))
+async def cmd_quiz(m: types.Message): await m.reply("🚧 Викторина в работе. " + GAME_WIP)
 
 # ---------- Статья / факт / цитата / гороскоп / погода / анекдот ----------
 def fmt_article(code, num, title): return f"Ст. {num} {ARTICLE_CODES[code]} — {esc(title)}"
@@ -1744,56 +2239,42 @@ async def cmd_remind(m: types.Message, cmd: CommandObject):
     await m.reply("🦇 Запомнил. Напомню. Может быть.")
 
 # ---------- Хелп ----------
-HELP_PLAYERS = (
-    "🦇 <b>Логос. Команды. Читай. Мне лень повторять.</b>\n\n"
-    "<b>Игрокам:</b>\n"
-    "статы · топ · профиль · достижения · баланс · дейли · перевод [сумма] · анекдот · цитата · факт · статья [номер или слово] · гороскоп [знак] · погода [город]\n"
-    "био · др · город · баннер · дети · усыновить · именинники\n"
-    "+ник [текст] — ник в РП-действиях (без текста — сбросить)\n"
-    "<b>Соролы</b> (до " + str(MAX_SOROLS) + "): предложить сорольство · разорвать сорольство · соролы\n"
-    "<b>Браки</b> (один супруг): предложить брак · развод · браки\n"
-    "отсрочка [дни] [причина] — отсрочка анкеты, напр. «логос взять отсрочку 5» (решает модер)\n"
-    "сорол · заявка · жалоба · вопрос · репорт · шёпот [текст] (ответом)\n"
-    "рпд [действие] — РП · рп_нет / рп_да\n"
-    "няшка · кьют · секси — подкаты Логоса\n"
-    "напомни [что] через [время]\n\n"
-    "<b>💼 Работы:</b> «логос работы» — список, «логос работа [название]» — пойти работать (раз в " + str(WORK_COOLDOWN_MIN) + " мин)\n"
-    "<b>🖼 Баннер профиля:</b> ответь на картинку командой «баннер» или пришли фото с подписью /баннер. «баннер снять» — убрать\n"
-    "<b>🎂 ДР:</b> «др 05.03» или «др 5 марта 2001» — в день рождения Логос созовёт всех поздравить и подарит " + str(BDAY_GIFT) + " логсов\n"
-    "<b>🏆 Топы:</b> «топ» (кнопки: посты · баланс · победы · мафия · виселица · крокодил · викторина · бункер), «топ баланс» и т.д."
-)
-HELP_GAMES = (
-    "🎮 <b>Игры и казино</b>\n"
-    "«логос игра» — список игр.\n"
-    "🎭 <b>Мафия</b> (" + str(MAFIA_MIN) + "–" + str(MAFIA_MAX) + "): мафия создать · войти · выйти · старт · отмена · роли · статы\n"
-    "☢️ <b>Бункер</b> (" + str(BUNKER_MIN) + "–" + str(BUNKER_MAX) + "): бункер создать · войти · старт · отмена · карта · правила\n"
-    "🔤 <b>Виселица</b>: виселица · виселица стоп — буквы кнопками или текстом, слово целиком тоже можно\n"
-    "🐊 <b>Крокодил</b>: крокодил · крокодил стоп — ведущий объясняет слово, остальные угадывают\n"
-    "🧠 <b>Викторина</b>: викторина [раундов до " + str(QUIZ_ROUNDS_MAX) + "] · викторина стоп\n"
-    "🎰 казино · слоты · рулетка · монетка · кости"
-)
-HELP_ADMINS = (
-    "<b>Админам:</b>\n"
-    "мут [срок] [причина] · размут · бан [срок] [причина] · разбан · кик · варн · унварн · история · наказания\n"
-    "рест [дни] · унрест · анкета [ник] · заметка [текст] · список · админы · повысить 1/2/3 · понизить\n"
-    f"чистка [итог|конец] · закрыть чистку · пост [N] (ответом — засчитать пост). Норма недели: {POST_NORM} поста (только вручную); чистка — вс 17:00 МСК\n"
-    "наградить @игрок [награда] (или ответом) · +титул [текст] (в профиле) · +тег [текст] (тег в Телеграме и в топе; «+тег снять») · цитируй [текст]\n"
-    "<b>Владельцу:</b> сетка [id...] · глобан · глоразбан\n\n"
-    "<b>Обращение:</b> «логос …», «лог …», «! …» без слэша. Просто «Лог» — отзовусь.\n"
-    "<b>Помощь:</b> /help · «логос хелп» · «хелп логос» · «логос помощь»\n"
-    "<b>Срок:</b> 30м, 2ч, 7д, 1н, 1мес, навсегда.\n"
-    "<b>Без срока:</b> мут 60м, варн 30д, бан навсегда.\n"
-    f"{WARN_LIMIT} варна = авто-мут {WARN_LIMIT_MUTE_HOURS}ч."
-)
-@dp.message(Command("help", "помощь", "хелп"))
+@dp.message(Command("help", "помощь"))
 async def cmd_help(m: types.Message):
-    for part in (HELP_PLAYERS, HELP_GAMES, HELP_ADMINS):     # три сообщения — лимит Телеграма 4096 символов
-        await m.answer(part)
-# «хелп логос», «помощь лог», «help логос» — порядок слов наоборот (прямой порядок ловит LogosPrefix)
-@dp.message(F.text.regexp(r"(?i)^\s*(?:хелп|help|помощь|команды)[\s,:;!]+(?:логос|лог)(?![а-яёa-z0-9_])\s*[!?.]*\s*$"))
-async def help_reversed(m: types.Message): await cmd_help(m)
-@dp.message(F.text.regexp(r"(?i)^\s*(?:логос|лог)[\s,:;!]+(?:help|команды|что\s+умеешь)\s*[!?.]*\s*$"))
-async def help_en(m: types.Message): await cmd_help(m)
+    await m.reply(
+        "🦇 <b>Логос. Команды. Читай. Мне лень повторять.</b>\n\n"
+        "<b>Как обращаться:</b> все команды работают без префикса: «топ», «статы», «соролы @ник», «пост», «анкета». Префиксы «логос», «лог», «!», «+» тоже можно. Можно и с ними: «логос …», «лог …», «! …». "
+        "Цель — ответом на сообщение или <b>@юзернеймом</b> (ID не нужен).\n\n"
+        "<b>📊 Активность</b>\n"
+        "статы [@ник] · топ дня / недели / месяца / вся — по сообщениям · топ постов · игротоп (отдельный топ игр)\n"
+        f"Норма на чистке: {MSG_NORM_WEEK} сообщений и {POST_NORM} поста в неделю (видно в профиле и статах).\n"
+        "+пост — ответом на свой пост (засчитать). Пост с твоим #хештегом (например #Иван) засчитывается сам — в главной беседе сетки, даже если отправлен в другой беседе сетки.\n\n"
+        "<b>📝 Анкеты</b>\n"
+        "+анкета — анкета по шаблону в ЛС бота: создатель одобряет, статья уходит в Telegraph, анкета засчитывается сама\n"
+        "сорол — анкета поиска сорола (желаемая роль, пол/возраст, размер постов, критерии) · отсрочка [дни] [причина] · заявка · жалоба · вопрос\n\n"
+        "<b>💞 Отношения</b>\n"
+        f"предложить сорольство [@ник] (до {MAX_SOROLS}) · разорвать сорольство · соролы · предложить брак [@ник] · развод · браки\n"
+        "отношения [@ник] — шкала отношений · дети · усыновить\n\n"
+        "<b>🎭 РП</b>\n"
+        "[действие] [@ник] — «обнять @ник», «поцеловать» ответом на сообщение (слово «рпд» не нужно; «рпд» — список действий) · рп_нет / рп_да · шёпот [@ник] текст\n"
+        f"🌟 Личные рпд у каждого: до {RPD_MAX} шт. — <code>+рпд название / эмодзи / текст</code> (%user% — кто, %target% — на кого), «рпд список» (в ЛС), <code>-рпд номер или название</code>\n\n"
+        "<b>Прочее:</b> профиль · био · др · город · +ник [текст] · достижения · анекдот · цитата · факт · статья · гороскоп · погода · напомни [что] через [время] · няшка · кьют · секси\n"
+        f"<b>Мафия</b> ({MAFIA_MIN}–{MAFIA_MAX}): мафия создать · войти · выйти · старт · отмена · роли · статы. Остальные мини-игры в работе 🚧")
+    await m.answer(
+        "<b>💰 Экономика</b>\n"
+        f"баланс · дейли · перевод [@ник] [сумма] · казино · слоты · рулетка · монетка · кости\n"
+        f"устроиться на работу — выбрать работу · работать (раз в {WORK_COOLDOWN_MIN} мин) · уволиться\n"
+        f"магазин · купить [товар] [@ник] — разбан {fmt_n(SHOP['разбан']['price'])} (другому), снятие варна {fmt_n(SHOP['снятие варна']['price'])}, снятие мута {fmt_n(SHOP['снятие мута']['price'])} (себе или другому), плюшки для шкалы отношений\n"
+        f"кредит [сумма] — взять в долг ({int(CREDIT_RATE*100)}%, {days_word(CREDIT_DAYS)}); вернуть кредит [сумма]; банкротство. Просрочка = штраф и падение кредитного рейтинга.\n\n"
+        "<b>🛡 Админам</b>\n"
+        "мут [срок] [причина] · размут · бан · разбан · кик · варн · унварн · история · наказания (цель — ответом, @ником или ID)\n"
+        "рест [дни] · унрест · анкета [@ник] [ник] (принять вручную) · список анкет · заметка [текст] · список · админы · повысить 1/2/3 · понизить\n"
+        "соролы @user1 @user2 · брак @user1 @user2 — соединить без согласия\n"
+        f"чистка [итог|конец] · закрыть чистку · пост [N] @ник (засчитать/снять посты). Чистка — вс 17:00 МСК\n"
+        "наградить @ник [награда] · +титул [текст] · +тег [текст] («+тег снять») · цитируй [текст]\n"
+        "<b>Владельцу:</b> сетка [id...] · главная (выбрать главную беседу сетки; в остальных бот молчит и только банит) · глобан · глоразбан · одобрение анкет — кнопками в ЛС\n\n"
+        "<b>Срок:</b> 30м, 2ч, 7д, 1н, 1мес, навсегда. Без срока: мут 60м, варн 30д, бан навсегда.\n"
+        f"{WARN_LIMIT} варна = авто-бан навсегда.")
 
 # ---------- Добавление бота ----------
 @dp.my_chat_member(ChatMemberUpdatedFilter(member_status_changed=IS_NOT_MEMBER >> (MEMBER | ADMINISTRATOR)))
@@ -1829,12 +2310,11 @@ async def on_new(m: types.Message):
     await summon(m.chat.id, f"🦇 <b>Поприветствуйте.</b>\n{names}\nАнкету сдайте за {days_word(ANKETA_DAYS)}. Или не сдавайте. Мне лень вас кикать.", exclude={u.id for u in newbies})
 @dp.message(F.left_chat_member)
 async def on_left(m: types.Message):
-    u = m.left_chat_member
-    set_field(m.chat.id, u.id, "left_chat", 1)
-    if u.is_bot: return
-    ensure_user(m.chat.id, u); set_field(m.chat.id, u.id, "left_chat", 1)   # ensure_user сбрасывает флаг — ставим снова
-    label = tag_of(m.chat.id, u.id) or u.full_name
-    await m.answer(f"🦇 <b>{esc(label)}</b> покинул нас. Жаль, наверное?")
+    lu = m.left_chat_member
+    set_field(m.chat.id, lu.id, "left_chat", 1)
+    if lu.is_bot or (m.from_user and m.from_user.id != lu.id): return     # исключили/забанили — это не «вышел сам»
+    try: await ping_admins(m.chat.id, f"🪽 {mention(lu.id, lu.full_name)} покинул(а) беседу. Модераторы, в курсе.", exclude={lu.id})
+    except Exception as e: print(f"on_left: {e}")
 
 @dp.message(Command("call", "калл"))
 async def cmd_call(m: types.Message, cmd: CommandObject):
@@ -2102,7 +2582,6 @@ async def mf_main(m: types.Message, cmd: CommandObject):
     args = (cmd.args or "").strip().lower(); g = mafia_get(m.chat.id)
     if args in ("создать", "create", "new"):
         if g: return await m.reply("🎭 Игра уже есть. «мафия отмена» — чтобы сбросить.")
-        if await busy_reply(m): return
         g = MAFIA_STATE[m.chat.id] = {"chat_id": m.chat.id, "host_id": m.from_user.id, "phase": "lobby", "day": 0,
                                       "players": [], "night_actions": {}, "votes": {}, "flags": {}, "ev": None, "task": None}
         err = mf_join(g, m.from_user)
@@ -2395,29 +2874,31 @@ async def send_lines(chat_id, header, lines):
     if chunk.strip(): await bot.send_message(chat_id, chunk)
 
 def cleanup_groups(chat_id, admins):
-    now = time.time(); g = {"ok": [], "posts": [], "new": [], "rest": []}
-    cur.execute("SELECT user_id,tg_name,rp_nick,post_count,rest_until,joined FROM users WHERE chat_id=? AND left_chat=0", (chat_id,))
-    for uid, name, nick, posts, rest, joined in cur.fetchall():
+    now = time.time(); g = {"ok": [], "posts": [], "new": [], "rest": []}; wm = week_msgs_map(chat_id)
+    cur.execute("SELECT user_id,tg_name,rp_nick,post_count,rest_until,joined,tag FROM users WHERE chat_id=? AND left_chat=0", (chat_id,))
+    for uid, name, nick, posts, rest, joined, tg in cur.fetchall():
         if uid in admins: continue
-        stat = f"{mention(uid, name, nick)} — {posts}/{POST_NORM} постов"
+        msgs = wm.get(uid, 0)
+        stat = f"{mention(uid, name, nick)}{f' «{esc(tg)}»' if tg else ''} — посты {posts}/{POST_NORM}, сообщения {msgs}/{MSG_NORM_WEEK}"
         if now - (joined or 0) < NEW_DAYS*DAY: g["new"].append(stat)
-        elif rest > now: g["rest"].append(stat)
-        elif posts >= POST_NORM: g["ok"].append(stat)
+        elif rest > now: g["rest"].append(stat)          # в ресте: показываем, но в «недобрали»/варны не попадает
+        elif posts >= POST_NORM and msgs >= MSG_NORM_WEEK: g["ok"].append(stat)
         else:
-            # варн: набрал только часть постов (напр. 1/2)
-            g["posts"].append(stat + (" ⚠️ варн" if posts > 0 else ""))
+            # варн: набрана только часть нормы (посты или сообщения)
+            partial = (0 < posts < POST_NORM) or (0 < msgs < MSG_NORM_WEEK)
+            g["posts"].append(stat + (" ⚠️ варн" if partial else ""))
     return g
 
 async def send_cleanup_report(chat_id, preview=False):
     admins = await admin_ids(chat_id) or {OWNER_ID}
     g = cleanup_groups(chat_id, admins)
-    head = f"🧹 <b>Чистка. Итоги недели{' (предварительно)' if preview else ''}</b>\nНорма: {POST_NORM} поста (считаются вручную). Админы не учитываются."
+    head = f"🧹 <b>Чистка. Итоги недели{' (предварительно)' if preview else ''}</b>\nНорма: {POST_NORM} поста (свой #хештег, «+пост» или вручную) и {MSG_NORM_WEEK} сообщений в неделю. Админы не учитываются; нью и рестники показаны отдельно и в «недобрали» не попадают."
     lines = []
-    for title, key in (("✅ Набрали норму", "ok"), ("📝 Недобрали посты", "posts"), (f"🆕 Нью (в беседе до {NEW_DAYS} дн.)", "new"), ("🛌 В ресте", "rest")):
+    for title, key in (("✅ Набрали норму", "ok"), ("📝 Недобрали", "posts"), (f"🆕 Нью (в беседе до {NEW_DAYS} дн.)", "new"), ("🛌 В ресте (не засчитываются)", "rest")):
         lines.append(f"\n<b>{title} ({len(g[key])}):</b>")
         lines += ["• " + x for x in g[key]] or ["—"]
-    lines.append("\n⚠️ — кандидаты на варн (набрана только часть постов). Варн выдаёт админ: «логос варн» ответом.\n"
-                 "Засчитать забытый пост: «логос пост» ответом на игрока. Обновить итоги: «логос чистка итог». Закончить: «логос чистка конец».")
+    lines.append("\n⚠️ — кандидаты на варн (набрана только часть нормы). Варн выдаёт админ: «варн» ответом или @ником.\n"
+                 "Засчитать забытый пост: «пост» ответом на игрока. Обновить итоги: «чистка итог». Закончить: «чистка конец».")
     await send_lines(chat_id, head, lines)
 
 async def start_cleanup(chat_id):
@@ -2474,610 +2955,303 @@ async def cmd_close(m: types.Message, cmd: CommandObject):
     if (cmd.args or "").strip().lower().startswith("чистк"):
         await cmd_cleanup(m, CommandObject(prefix="/", command="чистка", args="конец"))
 
+def count_post_message(cid, msg_id):
+    """True, если пост с этим message_id засчитан впервые."""
+    cur.execute("INSERT OR IGNORE INTO counted_posts(chat_id,message_id) VALUES(?,?)", (cid, msg_id)); conn.commit()
+    return cur.rowcount == 1
+def msg_link(chat, msg_id):
+    if getattr(chat, "username", None): return f"https://t.me/{chat.username}/{msg_id}"
+    s = str(chat.id)
+    return f"https://t.me/c/{s[4:]}/{msg_id}" if s.startswith("-100") else ""
+async def notify_owner_post(chat, user, tag_txt, posts, msg_id):
+    link = msg_link(chat, msg_id)
+    try: await bot.send_message(OWNER_ID, f"📝 Пост засчитан: {mention(user.id, user.full_name)}{tag_txt}\nНорма: {posts}/{POST_NORM}\nЧат: {esc(chat.title)}" + (f"\n{link}" if link else ""), disable_web_page_preview=True)
+    except Exception: pass
+
 @dp.message(Command("addpost", "пост", "добавить_пост"))
 async def cmd_addpost(m: types.Message, cmd: CommandObject):
-    if m.chat.type == "private" or not await is_admin(m.chat.id, m.from_user.id): return
-    t = reply_target(m)
-    if not t: return await m.reply("Ответом на сообщение игрока. Можно с числом: «пост 2» или «пост -1».")
-    n = 1
-    if (cmd.args or "").strip():
-        try: n = int(cmd.args.split()[0])
-        except ValueError: return await m.reply("Число постов — цифрой.")
-    if n == 0 or abs(n) > 10: return await m.reply("От -10 до 10, не ноль.")
-    ensure_user(m.chat.id, t)
-    cur.execute("UPDATE users SET post_count=MAX(0,post_count+?) WHERE chat_id=? AND user_id=?", (n, m.chat.id, t.id)); conn.commit()
-    await m.reply(f"📝 {name_of(m.chat.id, t.id)}: {'пост засчитан' if n > 0 else 'пост снят'}. Теперь {get_user(m.chat.id, t.id)[7]}/{POST_NORM}.")
+    """+пост: участник — ответом на СВОЙ пост (засчитывается один раз). Админ — любому: «+пост @ник», ответом, «пост 2», «пост -1»."""
+    if m.chat.type == "private": return
+    cid = m.chat.id; args = (cmd.args or "").strip()
+    if await is_admin(cid, m.from_user.id):
+        uid, name, rest = pick_target(m, args, True)
+        if uid == 0: return await m.reply(UNKNOWN_AT)
+        if uid is None: return await m.reply("Ответом на сообщение игрока или @юзернеймом. Можно с числом: «пост 2» или «пост -1».")
+        n = 1
+        if rest.strip():
+            try: n = int(rest.split()[0])
+            except ValueError: return await m.reply("Число постов — цифрой.")
+        if n == 0 or abs(n) > 10: return await m.reply("От -10 до 10, не ноль.")
+        if not get_user(cid, uid): return await m.reply(UNKNOWN_AT)
+        cur.execute("UPDATE users SET post_count=MAX(0,post_count+?) WHERE chat_id=? AND user_id=?", (n, cid, uid)); conn.commit()
+        return await m.reply(f"📝 {name_of(cid, uid)}: {'пост засчитан' if n > 0 else 'пост снят'}. Теперь {get_user(cid, uid)[7]}/{POST_NORM}.")
+    r = m.reply_to_message; ensure_user(cid, m.from_user)
+    if not r or not r.from_user or r.from_user.id != m.from_user.id: return await m.reply("📝 «+пост» — ответом на свой пост. Или поставь в посте свой хештег (например #Иван).")
+    text = r.text or r.caption or ""
+    if POST_MIN_LEN and len(text) < POST_MIN_LEN: return await m.reply(f"📝 Слишком короткий пост (нужно от {POST_MIN_LEN} символов).")
+    if not count_post_message(cid, r.message_id): return await m.reply("📝 Этот пост уже засчитан.")
+    cur.execute("UPDATE users SET post_count=post_count+1 WHERE chat_id=? AND user_id=?", (cid, m.from_user.id)); conn.commit()
+    posts = get_user(cid, m.from_user.id)[7]
+    await m.reply(f"📝 Пост засчитан. Теперь {posts}/{POST_NORM}.")
+    await notify_owner_post(m.chat, m.from_user, " (+пост)", posts, r.message_id)
 
-# ================== ИГРЫ: ВИСЕЛИЦА · КРОКОДИЛ · ВИКТОРИНА · БУНКЕР ==================
-# В чате одновременно идёт только одна игра (мафия / бункер / виселица / крокодил / викторина).
-GAME_STATE = {}          # chat_id -> виселица / крокодил / викторина
-BUNKER_STATE = {}        # chat_id -> бункер
-GAME_TASKS = set()       # чтобы фоновые задачи не собрал GC
-GAME_TITLES = {"hangman": "виселица", "croc": "крокодил", "quiz": "викторина", "bunker": "бункер", "mafia": "мафия"}
-GAME_MENU = (
-    "🎮 <b>Игры Логоса</b>\n\n"
-    "🎭 <b>Мафия</b> — «логос мафия создать»\n"
-    "☢️ <b>Бункер</b> — «логос бункер создать» (правила: «бункер правила»)\n"
-    "🔤 <b>Виселица</b> — «логос виселица»\n"
-    "🐊 <b>Крокодил</b> — «логос крокодил»\n"
-    "🧠 <b>Викторина</b> — «логос викторина 5»\n"
-    "🎰 Казино — «логос казино»\n\n"
-    "За победы и угаданное капают логсы, а статы видно в «логос топ» и «логос статы».")
+# ================== ШКАЛА ОТНОШЕНИЙ ==================
+# Очки пары 0..BOND_MAX. Растут от плюшек из магазина и от рпд между двумя игроками (+1, не больше +5 в сутки на пару).
+BOND_LEVELS = [(0, "Незнакомцы", "🫥"), (30, "Знакомые", "🙂"), (100, "Приятели", "😊"), (250, "Друзья", "🤝"),
+               (450, "Близкие", "💛"), (700, "Родные души", "💞"), (1000, "Нерушимая связь", "💍")]
+def bond_level(p): return max(i for i, (t, _, _) in enumerate(BOND_LEVELS) if p >= t)
+def bond_label(p): _, n, e = BOND_LEVELS[bond_level(p)]; return f"{e} {n}"
+def bond_bar(p):
+    k = round(10 * min(p, BOND_MAX) / BOND_MAX)
+    if p > 0: k = max(1, k)
+    return "▰" * k + "▱" * (10 - k)
+def bond_get(cid, a, b):
+    a, b = _pair(a, b); cur.execute("SELECT points FROM bonds WHERE chat_id=? AND user_a=? AND user_b=?", (cid, a, b)); r = cur.fetchone(); return r[0] if r else 0
+def bond_add(cid, a, b, pts, daily_cap=None):
+    """-> (было, стало). daily_cap — суточный лимит бесплатных очков на пару (для подарков лимита нет)."""
+    a, b = _pair(a, b); today = today_str()
+    cur.execute("SELECT points,day,day_gain FROM bonds WHERE chat_id=? AND user_a=? AND user_b=?", (cid, a, b)); r = cur.fetchone()
+    p, d, g = r if r else (0, "", 0)
+    if d != today: d, g = today, 0
+    if daily_cap is not None: pts = max(0, min(pts, daily_cap - g))
+    if pts <= 0 or p >= BOND_MAX: return p, p
+    newp = min(BOND_MAX, p + pts)
+    if daily_cap is not None: g += pts
+    cur.execute("INSERT OR REPLACE INTO bonds(chat_id,user_a,user_b,points,day,day_gain) VALUES(?,?,?,?,?,?)", (cid, a, b, newp, d, g)); conn.commit()
+    return p, newp
+def bond_top_line(cid, uid):
+    cur.execute("SELECT CASE WHEN user_a=? THEN user_b ELSE user_a END,points FROM bonds WHERE chat_id=? AND (user_a=? OR user_b=?) ORDER BY points DESC LIMIT 1", (uid, cid, uid, uid)); r = cur.fetchone()
+    return f"Лучшие отношения: {name_of(cid, r[0])} — {bond_label(r[1])} ({r[1]})" if r and r[1] > 0 else "Лучшие отношения: —"
+def bond_card(cid, a, b):
+    p = bond_get(cid, a, b); lvl = bond_level(p); st = []
+    if spouse_of(cid, a) == b: st.append("💍 в браке")
+    if are_sorols(cid, a, b): st.append("💞 соролы")
+    nxt = f"До «{BOND_LEVELS[lvl+1][1]}»: {BOND_LEVELS[lvl+1][0] - p}" if lvl + 1 < len(BOND_LEVELS) else "Выше некуда."
+    return f"💞 {name_of(cid,a)} ↔ {name_of(cid,b)}\n{bond_label(p)}\n{bond_bar(p)} {p}/{BOND_MAX}\n{nxt}" + (f"\n{' · '.join(st)}" if st else "")
+@dp.message(Command("relations", "отношения", "шкала"))
+async def cmd_relations(m: types.Message, cmd: CommandObject = None):
+    """отношения @ник — шкала между вами; «отношения» — твои лучшие пары."""
+    if m.chat.type == "private": return
+    cid = m.chat.id; ensure_user(cid, m.from_user)
+    tid, _, _ = pick_target(m, (cmd.args if cmd else "") or "", True)
+    if tid == 0: return await m.reply(UNKNOWN_AT)
+    if tid and tid != m.from_user.id: return await m.reply(bond_card(cid, m.from_user.id, tid))
+    uid = m.from_user.id
+    cur.execute("SELECT CASE WHEN user_a=? THEN user_b ELSE user_a END,points FROM bonds WHERE chat_id=? AND (user_a=? OR user_b=?) AND points>0 ORDER BY points DESC LIMIT 8", (uid, cid, uid, uid)); rows = cur.fetchall()
+    if not rows: return await m.reply("💞 Пока ни с кем. Рпд («рпд обнять» ответом) и плюшки из «магазин» растят шкалу.")
+    await reply_lines(m, "💞 <b>Твои отношения:</b>", [f"{name_of(cid,o)} — {bond_label(p)} {bond_bar(p)} {p}" for o, p in rows])
 
-def spawn(coro):
-    t = asyncio.create_task(coro); GAME_TASKS.add(t); t.add_done_callback(GAME_TASKS.discard); return t
-def norm(t): return (t or "").strip().lower().replace("ё", "е")
-def touch(m):
-    """Игровые хендлеры стоят раньше track — отмечаем активность сами, чтобы игрока не кикнуло за неактив."""
-    if m.from_user: cur.execute("UPDATE users SET last_active=? WHERE chat_id=? AND user_id=?", (time.time(), m.chat.id, m.from_user.id)); conn.commit()
-def pay(chat_id, user, amt): ensure_user(chat_id, user); add_logs(chat_id, user.id, amt)
-def get_game(chat_id, kind):
-    g = GAME_STATE.get(chat_id)
-    if not g or g["type"] != kind: return None
-    if kind == "hangman" and time.time() - g["started"] > HANG_EXPIRE_MIN * 60:   # забытая виселица протухает сама
-        GAME_STATE.pop(chat_id, None); return None
-    return g
-def active_game(chat_id):
-    g = GAME_STATE.get(chat_id)
-    if g and get_game(chat_id, g["type"]): return g["type"]
-    if chat_id in BUNKER_STATE: return "bunker"
-    if mafia_get(chat_id): return "mafia"
-    return None
-async def busy_reply(m):
-    a = active_game(m.chat.id)
-    if a: await m.reply(f"🦇 В чате уже идёт игра: <b>{GAME_TITLES[a]}</b>. Дождитесь конца или остановите её («{GAME_TITLES[a]} стоп»)."); return True
-    return False
-async def can_stop(m, host_id): return m.from_user.id == host_id or await is_admin(m.chat.id, m.from_user.id)
-
-@dp.message(Command("game", "игра", "игры"))
-async def cmd_game(m: types.Message): await m.reply(GAME_MENU)
-
-# ---------------------------------------------------------------- ВИСЕЛИЦА
-HANG_WORDS = {
-    "🐾 Животные": "крокодил динозавр жираф пингвин бегемот носорог хамелеон попугай черепаха скорпион леопард кенгуру тираннозавр стегозавр мамонт страус дельфин осьминог верблюд фламинго".split(),
-    "🍎 Еда": "бутерброд картошка шоколад мороженое пельмени огурец апельсин сметана макароны баранка чебурек шашлык пирожное арбуз мармелад солянка".split(),
-    "🌍 Места": "москва париж токио австралия швейцария исландия египет камчатка байкал лондон мадрид стамбул антарктида эверест сахара".split(),
-    "💻 Техника": "компьютер клавиатура телефон интернет программа монитор наушники процессор роутер телеграм алгоритм пароль браузер видеокарта".split(),
-    "⚔️ Фэнтези": "бессмертие приключение подземелье заклинание чародей рыцарь дракон сокровище пророчество гладиатор алхимик вампир оборотень призрак".split(),
-    "🌌 Природа": "галактика вулкан ураган радуга метеорит комета океан водопад пустыня созвездие землетрясение айсберг джунгли".split(),
+# ================== МАГАЗИН ==================
+SHOP = {
+    "разбан":       {"price": 1_000_000, "kind": "unban",  "who": "other", "emoji": "🔓", "desc": "снять бан с другого игрока"},
+    "снятие варна": {"price": 10_000,    "kind": "unwarn", "who": "any",   "emoji": "⚠️", "desc": "снять один варн (себе или другому)"},
+    "снятие мута":  {"price": 100_000,   "kind": "unmute", "who": "any",   "emoji": "🔊", "desc": "снять мут (себе или другому)"},
+    "шоколадка":    {"price": 100,    "kind": "gift", "who": "other", "emoji": "🍫", "pts": 5,   "desc": "шоколадка"},
+    "роза":         {"price": 300,    "kind": "gift", "who": "other", "emoji": "🌹", "pts": 15,  "desc": "роза"},
+    "мишка":        {"price": 1000,   "kind": "gift", "who": "other", "emoji": "🧸", "pts": 45,  "desc": "плюшевый мишка"},
+    "букет":        {"price": 2500,   "kind": "gift", "who": "other", "emoji": "💐", "pts": 105, "desc": "большой букет"},
+    "ужин":         {"price": 6000,   "kind": "gift", "who": "other", "emoji": "🕯", "pts": 240, "desc": "ужин при свечах"},
+    "путешествие":  {"price": 20000,  "kind": "gift", "who": "other", "emoji": "✈️", "pts": 700, "desc": "путешествие вдвоём"},
 }
-RU_LETTERS = "абвгдежзийклмнопрстуфхцчшщъыьэюя"
-def gallows(n):
-    head = "X" if n >= 7 else ("O" if n >= 1 else " ")
-    la, bd, ra = ("/" if n >= 3 else " "), ("|" if n >= 2 else " "), ("\\" if n >= 4 else " ")
-    ll, rl = ("/" if n >= 5 else " "), ("\\" if n >= 6 else " ")
-    return f"  +---+\n  |   |\n  |   {head}\n  |  {la}{bd}{ra}\n  |  {ll} {rl}\n  |\n========="
-def hg_render(g, result=""):
-    word = g["word"]; show = " ".join((ch.upper() if (ch in g["guessed"] or g["over"]) else "_") for ch in word)
-    wrong = ", ".join(c.upper() for c in sorted(g["wrong"])) or "—"
-    return (f"🔤 <b>Виселица</b> · {g['cat']}\n<pre>{gallows(g['mistakes'])}</pre>\n<code>{show}</code>\n"
-            f"Ошибки ({g['mistakes']}/{HANG_LIVES}): {wrong}\nБукв в слове: {len(word)}\n"
-            + (result or "<i>Жми буквы или пиши букву / слово целиком в чат.</i>"))
-def hg_kb(g):
-    kb = InlineKeyboardBuilder()
-    for ch in RU_LETTERS:
-        if ch not in g["guessed"] and ch not in g["wrong"]: kb.button(text=ch.upper(), callback_data=f"hg:{ch}")
-    kb.adjust(8); return kb.as_markup()
-async def hg_refresh(g, result=""):
-    over = GAME_STATE.get(g["chat_id"]) is not g
-    try: await bot.edit_message_text(hg_render(g, result), chat_id=g["chat_id"], message_id=g["msg_id"], reply_markup=None if over else hg_kb(g))
-    except Exception: pass
-async def hg_finish(g, winner):
-    cid = g["chat_id"]
-    if GAME_STATE.get(cid) is g: GAME_STATE.pop(cid, None)
-    g["over"] = True
-    for uid in g["players"]: game_stat_add(cid, uid, "hangman", bool(winner) and uid == winner.id)
-    if winner:
-        pay(cid, winner, HANG_REWARD_WIN)
-        res = f"🏆 {mention(winner.id, winner.full_name)} угадал слово <b>«{g['word'].upper()}»</b>! +{HANG_REWARD_WIN} логсов."
+SHOP_ALIASES = {"варн": "снятие варна", "снять варн": "снятие варна", "мут": "снятие мута", "снять мут": "снятие мута",
+                "плюшевый мишка": "мишка", "ужин при свечах": "ужин", "цветы": "букет", "шоколад": "шоколадка"}
+for _k in SHOP: SHOP_ALIASES[_k] = _k
+def shop_find(text):
+    """«снятие варна @ник» -> ('снятие варна', '@ник') или None."""
+    low = (text or "").lower().strip()
+    for al in sorted(SHOP_ALIASES, key=len, reverse=True):
+        if low == al or low.startswith(al + " "): return SHOP_ALIASES[al], (text or "").strip()[len(al):].strip()
+    return None
+@dp.message(Command("shop", "магазин"))
+async def cmd_shop(m: types.Message):
+    if m.chat.type == "private": return
+    cid = m.chat.id; ensure_user(cid, m.from_user); bal = get_user(cid, m.from_user.id)[18]
+    lines = [f"🛒 <b>Магазин Логоса</b> · у тебя {fmt_n(bal)} 🦇", "", "<b>Услуги:</b>"]
+    lines += [f"{v['emoji']} {k} — {fmt_n(v['price'])} ({v['desc']})" for k, v in SHOP.items() if v["kind"] != "gift"]
+    lines += ["", "<b>Плюшки для шкалы отношений</b> (дарятся другому игроку):"]
+    lines += [f"{v['emoji']} {k} — {fmt_n(v['price'])} → +{v['pts']} очков" for k, v in SHOP.items() if v["kind"] == "gift"]
+    lines += ["", "Купить: «купить мишка @ник», «купить снятие варна» (себе) или «купить снятие мута @ник», «купить разбан @ник/ID».",
+              "Шкала: «отношения @ник». Уровни: " + " → ".join(n for _, n, _ in BOND_LEVELS) + "."]
+    kb = InlineKeyboardBuilder(); me = BOT_USERNAME or (await bot.get_me()).username
+    kb.button(text="🔇 Снять мут/варн себе (в ЛС)", url=f"https://t.me/{me}?start=shop_{cid}")
+    await m.reply("\n".join(lines), reply_markup=kb.as_markup())
+
+async def shop_apply(cid, buyer, tid, key):
+    """Покупка. -> (успех, текст). Деньги списываются только при успешном применении."""
+    item = SHOP[key]; kind, price = item["kind"], item["price"]; bu = get_user(cid, buyer)
+    if not bu: return False, "🪽 Тебя нет в базе чата."
+    if bu[18] < price: return False, f"🪽 Нужно {fmt_n(price)} логсов, у тебя {fmt_n(bu[18])}."
+    if item["who"] == "other" and tid == buyer: return False, "🪽 Это покупается только для другого игрока."
+    if not get_user(cid, tid) and kind != "unban": return False, UNKNOWN_AT
+    bn, tn = name_of(cid, buyer), name_of(cid, tid)
+    if kind == "unwarn":
+        if count_warns(cid, tid) == 0: return False, f"🪽 У {tn} нет активных варнов. Деньги целы."
+        add_logs(cid, buyer, -price)
+        cur.execute("UPDATE punishments SET active=0 WHERE id=(SELECT id FROM punishments WHERE chat_id=? AND user_id=? AND kind='warn' AND active=1 AND (until=0 OR until>?) ORDER BY id DESC LIMIT 1)", (cid, tid, time.time())); conn.commit()
+        return True, f"🛒 {bn} купил(а) снятие варна для {tn} за {fmt_n(price)}. Варнов осталось: {count_warns(cid, tid)}."
+    if kind in ("unmute", "unban"):
+        try: mem = await bot.get_chat_member(cid, tid)
+        except Exception: return False, "🪽 Не нашёл такого игрока. Деньги целы."
+        if kind == "unmute" and (mem.status != "restricted" or getattr(mem, "can_send_messages", True)): return False, f"🪽 {tn} не в муте. Деньги целы."
+        if kind == "unban" and mem.status != "kicked": return False, f"🪽 {tn} не в бане. Деньги целы."
+        add_logs(cid, buyer, -price)
+        try:
+            if kind == "unmute": await bot.restrict_chat_member(cid, tid, permissions=full_perms())
+            else: await bot.unban_chat_member(cid, tid, only_if_banned=True)
+        except Exception as e:
+            add_logs(cid, buyer, price); return False, f"🪽 Не вышло: {esc(e)}{NO_RIGHTS}\nДеньги вернул."
+        cur.execute("UPDATE punishments SET active=0 WHERE chat_id=? AND user_id=? AND kind=?", (cid, tid, "mute" if kind == "unmute" else "ban")); conn.commit()
+        return True, f"🛒 {bn} купил(а) {key} для {tn} за {fmt_n(price)}. {'Говори тише.' if kind == 'unmute' else 'С возвращением. Не подведи.'}"
+    add_logs(cid, buyer, -price); old, new = bond_add(cid, buyer, tid, item["pts"])
+    txt = f"{item['emoji']} {bn} дарит {tn}: {item['desc']} (−{fmt_n(price)}).\n{bond_label(new)} {bond_bar(new)} {new}/{BOND_MAX} (+{new - old})"
+    if bond_level(new) > bond_level(old): txt += f"\n🎉 Новый уровень отношений: {bond_label(new)}!"
+    return True, txt
+@dp.message(Command("buy", "купить"))
+async def cmd_buy(m: types.Message, cmd: CommandObject = None):
+    if m.chat.type == "private": return
+    found = shop_find((cmd.args if cmd else "") or "")
+    if not found: return await m.reply("🛒 Нет такого товара. «магазин» — список.")
+    key, rest = found; cid = m.chat.id; ensure_user(cid, m.from_user)
+    if SHOP[key]["who"] == "other":
+        r = await resolve(m, rest)
+        if not r: return
+        tid = r[0]
     else:
-        res = f"☠️ Повесили. Слово было <b>«{g['word'].upper()}»</b>. Ну что вы, как дети."
-    await hg_refresh(g, res)
-    await bot.send_message(cid, res)
-async def hg_apply(g, user, guess):
-    """Возвращает короткий текст-реакцию или None, если сообщение не похоже на попытку."""
-    cid, word, guess = g["chat_id"], g["word"], norm(guess)
-    if len(guess) == 1 and guess not in RU_LETTERS: return None
-    if len(guess) > 1 and len(guess) != len(word): return None
-    ensure_user(cid, user); g["players"][user.id] = user.full_name
-    if len(guess) == 1:
-        if guess in g["guessed"] or guess in g["wrong"]: return "Эту букву уже называли."
-        if guess in word:
-            g["guessed"].add(guess); pay(cid, user, HANG_REWARD_LETTER)
-            note = f"✅ Есть «{guess.upper()}»! +{HANG_REWARD_LETTER}"
-            if all(ch in g["guessed"] for ch in word): await hg_finish(g, user)
-            return note
-        g["wrong"].add(guess); g["mistakes"] += 1; note = f"❌ Нет буквы «{guess.upper()}»."
+        r = await target_or_self(m, rest)
+        if not r: return
+        tid = r[0]
+    if tid == bot.id: return await m.reply("Ботам не покупаю.")
+    ok, text = await shop_apply(cid, m.from_user.id, tid, key)
+    await m.reply(text)
+
+async def shop_dm(m, cid):
+    u = get_user(cid, m.from_user.id)
+    if not u: return await m.answer("🪽 Тебя нет в базе этого чата. Напиши там хоть раз.")
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"🔊 Снять мут себе — {fmt_n(SHOP['снятие мута']['price'])}", callback_data=f"sd_mute_{cid}")
+    kb.button(text=f"⚠️ Снять варн себе — {fmt_n(SHOP['снятие варна']['price'])}", callback_data=f"sd_warn_{cid}"); kb.adjust(1)
+    await m.answer(f"🛒 <b>Магазин (личка)</b>\nБаланс в чате: {fmt_n(u[18])} 🦇\nЗдесь можно купить услуги себе, даже если ты в муте.", reply_markup=kb.as_markup())
+@dp.callback_query(F.data.regexp(r"^sd_(mute|warn)_-?\d+$"))
+async def shop_dm_cb(c: types.CallbackQuery):
+    _, what, cid = c.data.split("_"); cid = int(cid)
+    ok, text = await shop_apply(cid, c.from_user.id, c.from_user.id, "снятие мута" if what == "mute" else "снятие варна")
+    await c.message.answer(text)
+    if ok:
+        try: await bot.send_message(cid, text)
+        except Exception: pass
+    await c.answer()
+
+# ================== КРЕДИТЫ ==================
+def credit_score(cid, uid):
+    cur.execute("SELECT credit_score FROM users WHERE chat_id=? AND user_id=?", (cid, uid)); r = cur.fetchone(); return r[0] if r and r[0] is not None else CREDIT_START
+def set_score(cid, uid, val):
+    cur.execute("UPDATE users SET credit_score=? WHERE chat_id=? AND user_id=?", (max(CREDIT_MIN, min(CREDIT_MAX, int(val))), cid, uid)); conn.commit()
+def credit_limit(score): return 500 + (score - CREDIT_MIN) * 10     # 300 → 500, 600 → 3500, 850 → 6000
+def score_label(s):
+    return "💀 ужасный" if s < 400 else "😬 плохой" if s < 500 else "🙂 нормальный" if s < 650 else "😎 хороший" if s < 750 else "👑 отличный"
+def active_loan(cid, uid):
+    cur.execute("SELECT id,principal,debt,taken,due,last_penalty FROM loans WHERE chat_id=? AND user_id=? AND status='active'", (cid, uid)); return cur.fetchone()
+@dp.message(Command("credit", "кредит"))
+async def cmd_credit(m: types.Message, cmd: CommandObject = None):
+    """кредит [сумма] — взять; вернуть кредит [сумма]; банкротство."""
+    if m.chat.type == "private": return
+    cid, uid = m.chat.id, m.from_user.id; ensure_user(cid, m.from_user)
+    sub, _, tail = ((cmd.args if cmd else "") or "").strip().lower().partition(" ")
+    if sub in ("вернуть", "погасить", "repay"): return await credit_repay(m, tail.strip())
+    if sub in ("банкротство", "bankrupt"): return await cmd_bankruptcy(m)
+    now = time.time(); score = credit_score(cid, uid); loan = active_loan(cid, uid)
+    cur.execute("SELECT bankrupt_until FROM users WHERE chat_id=? AND user_id=?", (cid, uid)); bk = cur.fetchone()[0] or 0
+    if not sub.isdigit():
+        txt = (f"🏦 <b>Кредит Логоса</b>\nРейтинг: {score} ({score_label(score)}). Лимит: {fmt_n(credit_limit(score))}.\n"
+               f"Условия: возврат через {days_word(CREDIT_DAYS)}, процент {int(CREDIT_RATE*100)}%. Просрочка — штраф {int(CREDIT_PENALTY*100)}% долга за каждые сутки и минус к рейтингу. "
+               f"Не вытягиваешь — «банкротство».\nВзять: «кредит 2000». Вернуть: «вернуть кредит» или «вернуть кредит 500».")
+        if loan: txt += f"\n\n<b>Твой долг:</b> {fmt_n(loan[2])} до {fmt_ts(loan[4])}" + (" ⚠️ ПРОСРОЧЕН" if loan[4] < now else "")
+        if bk > now: txt += f"\n🏴 Ты банкрот до {fmt_ts(bk)} — кредиты закрыты."
+        return await m.reply(txt)
+    amount = int(sub)
+    if bk > now: return await m.reply(f"🏴 Ты банкрот до {fmt_ts(bk)}. Кредитов не будет.")
+    if loan: return await m.reply(f"🏦 Ты уже должен {fmt_n(loan[2])}. Сначала верни.")
+    if score < 350: return await m.reply(f"🏦 Рейтинг {score}. Кредитная история испорчена — отказ.")
+    lim = credit_limit(score)
+    if amount < 100: return await m.reply("🏦 Минимум 100.")
+    if amount > lim: return await m.reply(f"🏦 С рейтингом {score} максимум {fmt_n(lim)}.")
+    debt = -(-amount * (100 + int(CREDIT_RATE * 100)) // 100); due = now + CREDIT_DAYS * DAY
+    cur.execute("INSERT INTO loans(chat_id,user_id,principal,debt,taken,due) VALUES(?,?,?,?,?,?)", (cid, uid, amount, debt, now, due)); conn.commit()
+    add_logs(cid, uid, amount)
+    await m.reply(f"🏦 Выдал {fmt_n(amount)} логсов. Вернуть {fmt_n(debt)} до {fmt_ts(due)}. Просрочишь — штраф и минус к рейтингу.")
+async def credit_repay(m, tail):
+    cid, uid = m.chat.id, m.from_user.id; loan = active_loan(cid, uid)
+    if not loan: return await m.reply("🏦 Ты ничего не должен. Редкость.")
+    lid, _, debt, _, due, _ = loan; bal = get_user(cid, uid)[18]
+    if tail.isdigit(): pay = int(tail)
     else:
-        if guess == word: g["guessed"] |= set(word); await hg_finish(g, user); return "🎯 Слово угадано!"
-        g["mistakes"] += 1; note = f"❌ Слово не «{guess.upper()}»."
-    if g["mistakes"] >= HANG_LIVES: await hg_finish(g, None)
-    return note
-
-@dp.message(Command("hangman", "виселица"))
-async def cmd_hangman(m: types.Message, cmd: CommandObject = None):
-    if m.chat.type == "private": return await m.reply("Виселица — только в групповых чатах.")
-    arg = ((cmd.args if cmd else "") or "").strip().lower(); g = get_game(m.chat.id, "hangman")
-    if arg in ("стоп", "отмена", "stop"):
-        if not g: return await m.reply("Виселицы нет.")
-        if not await can_stop(m, g["host"]): return await m.reply("Остановить может запустивший или админ.")
-        GAME_STATE.pop(m.chat.id, None); g["over"] = True; await hg_refresh(g)
-        return await m.reply(f"🔤 Остановлено. Слово было «{g['word'].upper()}».")
-    if g: return await m.reply("🔤 Виселица уже идёт — смотри сообщение с доской выше.")
-    if await busy_reply(m): return
-    ensure_user(m.chat.id, m.from_user); cat = random.choice(list(HANG_WORDS))
-    g = {"type": "hangman", "chat_id": m.chat.id, "host": m.from_user.id, "word": random.choice(HANG_WORDS[cat]), "cat": cat,
-         "guessed": set(), "wrong": set(), "mistakes": 0, "players": {}, "started": time.time(), "over": False, "msg_id": 0}
-    GAME_STATE[m.chat.id] = g
-    g["msg_id"] = (await m.answer(hg_render(g), reply_markup=hg_kb(g))).message_id
-
-@dp.callback_query(F.data.startswith("hg:"))
-async def hg_cb(c: types.CallbackQuery):
-    g = get_game(c.message.chat.id, "hangman")
-    if not g or g["msg_id"] != c.message.message_id: return await c.answer("Эта игра уже закончена.")
-    note = await hg_apply(g, c.from_user, c.data[3:])
-    await c.answer(note or ""); await hg_refresh(g)
-
-def hg_guess_filter(m: types.Message):
-    if not m.text or not m.from_user or m.from_user.is_bot: return False
-    g = get_game(m.chat.id, "hangman")
-    if not g: return False
-    t = norm(m.text)
-    return bool(re.fullmatch(r"[а-я]+", t)) and (len(t) == 1 or len(t) == len(g["word"]))
-@dp.message(F.chat.type.in_({"group", "supergroup"}), hg_guess_filter)
-async def hg_text_guess(m: types.Message):
-    g = get_game(m.chat.id, "hangman")
-    if not g: return
-    touch(m); note = await hg_apply(g, m.from_user, m.text)
-    if note: await m.reply(note)
-    await hg_refresh(g)
-
-# ---------------------------------------------------------------- КРОКОДИЛ
-CROC_WORDS = """велосипед холодильник пылесос зонтик будильник самолёт паук робот вампир русалка кактус футбол балерина гитара мороженое банан пингвин
-космонавт ниндзя пират привидение снеговик фотоаппарат телескоп вулкан динозавр рыбалка парашют скакалка утюг чайник шахматы карусель жираф медведь водолаз
-фокусник дирижёр лыжник боксёр экскаватор светофор маяк корабль подушка очки ножницы расчёска зубная_щётка телевизор микрофон барабан скрипка
-стриптиз_нет цирк клоун акробат садовник повар пожарный доктор полицейский учитель тракторист ковёр ёлка подарок фейерверк радуга молния гроза""".split()
-CROC_WORDS = [w.replace("_", " ") for w in CROC_WORDS if "нет" not in w]
-def croc_kb():
-    kb = InlineKeyboardBuilder()
-    kb.button(text="👀 Слово", callback_data="cr:see"); kb.button(text="🔄 Другое слово", callback_data="cr:new"); kb.button(text="🏳 Сдаюсь", callback_data="cr:giveup")
-    kb.adjust(2, 1); return kb.as_markup()
-def croc_match(word, text):
-    w = norm(word)
-    for tok in re.findall(r"[а-я0-9]+", norm(text)):
-        if tok == w or (len(w) >= 5 and " " not in w and tok.startswith(w[:-1]) and abs(len(tok) - len(w)) <= 2): return True
-    return " " in w and w in norm(text)
-def croc_close(g):
-    if GAME_STATE.get(g["chat_id"]) is g: GAME_STATE.pop(g["chat_id"], None)
-    t = g.get("task")
-    if t and t is not asyncio.current_task(): t.cancel()
-async def croc_timer(g):
-    try: await asyncio.sleep(CROC_SEC)
-    except asyncio.CancelledError: return
-    if GAME_STATE.get(g["chat_id"]) is g:
-        croc_close(g); game_stat_add(g["chat_id"], g["host"], "croc", False)
-        await bot.send_message(g["chat_id"], f"⏰ Время вышло. Слово было «<b>{esc(g['word'])}</b>». Никто не угадал.")
-async def croc_begin(chat_id, host):
-    ensure_user(chat_id, host)
-    g = {"type": "croc", "chat_id": chat_id, "host": host.id, "host_name": host.full_name, "word": random.choice(CROC_WORDS), "rerolls": 0, "started": time.time()}
-    GAME_STATE[chat_id] = g
-    await bot.send_message(chat_id,
-        f"🐊 <b>Крокодил!</b>\nВедущий: {mention(host.id, host.full_name)}\n\n"
-        f"Ведущий жмёт «👀 Слово» (покажет только ему) и объясняет — жестами, описанием, как угодно, но <b>нельзя называть само слово</b>.\n"
-        f"Остальные пишут догадки прямо в чат. Время: {CROC_SEC} сек.", reply_markup=croc_kb())
-    g["task"] = spawn(croc_timer(g))
-@dp.message(Command("crocodile", "крокодил"))
-async def cmd_crocodile(m: types.Message, cmd: CommandObject = None):
-    if m.chat.type == "private": return await m.reply("Крокодил — только в групповых чатах.")
-    arg = ((cmd.args if cmd else "") or "").strip().lower(); g = get_game(m.chat.id, "croc")
-    if arg in ("стоп", "отмена", "stop"):
-        if not g: return await m.reply("Крокодила нет.")
-        if not await can_stop(m, g["host"]): return await m.reply("Остановить может ведущий или админ.")
-        croc_close(g); return await m.reply(f"🐊 Остановлено. Слово было «{esc(g['word'])}».")
-    if g: return await m.reply("🐊 Крокодил уже идёт — смотри сообщение выше.")
-    if await busy_reply(m): return
-    await croc_begin(m.chat.id, m.from_user)
-
-@dp.callback_query(F.data.startswith("cr:"))
-async def cr_cb(c: types.CallbackQuery):
-    parts = c.data.split(":"); act = parts[1]; cid = c.message.chat.id
-    if act == "next":                                                  # победитель хочет вести следующий раунд
-        if c.from_user.id != int(parts[2]): return await c.answer("Эта кнопка не для тебя.", show_alert=True)
-        if active_game(cid): return await c.answer("В чате уже идёт игра.", show_alert=True)
-        try: await c.message.edit_reply_markup(reply_markup=None)
+        pay = debt
+        if bal < debt: return await m.reply(f"🏦 Долг {fmt_n(debt)}, у тебя {fmt_n(bal)}. Можно частично: «вернуть кредит {max(1, bal)}».")
+    pay = min(pay, debt)
+    if pay < 1: return await m.reply("🏦 Сумма больше нуля.")
+    if bal < pay: return await m.reply(f"🏦 Не хватает: нужно {fmt_n(pay)}, у тебя {fmt_n(bal)}.")
+    add_logs(cid, uid, -pay)
+    if pay >= debt:
+        cur.execute("UPDATE loans SET debt=0,status='paid' WHERE id=?", (lid,)); conn.commit()
+        on_time = time.time() <= due; set_score(cid, uid, credit_score(cid, uid) + (25 if on_time else 5))
+        return await m.reply(f"🏦 Кредит погашен. {'Вовремя: рейтинг растёт.' if on_time else 'С опозданием, но рейтинг чуть поправлю.'} Рейтинг: {credit_score(cid, uid)}.")
+    cur.execute("UPDATE loans SET debt=debt-? WHERE id=?", (pay, lid)); conn.commit()
+    await m.reply(f"🏦 Принял {fmt_n(pay)}. Остаток долга: {fmt_n(debt - pay)}.")
+@dp.message(Command("bankruptcy", "банкротство"))
+async def cmd_bankruptcy(m: types.Message):
+    if m.chat.type == "private": return
+    cid, uid = m.chat.id, m.from_user.id; ensure_user(cid, m.from_user); loan = active_loan(cid, uid)
+    if not loan: return await m.reply("🏦 Долгов нет — банкротиться нечем.")
+    bal = get_user(cid, uid)[18]
+    if loan[4] > time.time() and bal >= loan[2]: return await m.reply("🏦 Ты платёжеспособен и не просрочен. Просто верни кредит.")
+    kb = InlineKeyboardBuilder(); kb.button(text="🏴 Объявить банкротство", callback_data=f"bk_y_{uid}"); kb.button(text="Отмена", callback_data=f"bk_n_{uid}"); kb.adjust(1)
+    await m.reply(f"🏴 <b>Банкротство</b>\nДолг {fmt_n(loan[2])} будет списан, но: весь баланс ({fmt_n(bal)}) уйдёт кредиторам, рейтинг станет {CREDIT_MIN}, кредиты закроются на {days_word(BANKRUPT_DAYS)}. Уверен?", reply_markup=kb.as_markup())
+@dp.callback_query(F.data.regexp(r"^bk_[yn]_\d+$"))
+async def bankrupt_cb(c: types.CallbackQuery):
+    _, ans, uid = c.data.split("_"); uid = int(uid); cid = c.message.chat.id
+    if c.from_user.id != uid: return await c.answer("Это не твоё банкротство.", show_alert=True)
+    if ans == "n": await c.message.edit_text("🏦 Передумал. Бывает."); return await c.answer()
+    loan = active_loan(cid, uid)
+    if not loan: await c.message.edit_text("🏦 Долга уже нет."); return await c.answer()
+    now = time.time()
+    cur.execute("UPDATE loans SET status='bankrupt' WHERE id=?", (loan[0],))
+    cur.execute("UPDATE users SET balance=0,credit_score=?,bankrupt_until=? WHERE chat_id=? AND user_id=?", (CREDIT_MIN, now + BANKRUPT_DAYS * DAY, cid, uid)); conn.commit()
+    await c.message.edit_text(f"🏴 {mention(uid, c.from_user.full_name)} объявлен банкротом. Долг списан, баланс обнулён, рейтинг {CREDIT_MIN}. Кредиты закрыты до {fmt_ts(now + BANKRUPT_DAYS * DAY)}.")
+    await c.answer()
+async def loans_check():
+    """Раз в час: просроченные кредиты — штраф и минус к рейтингу (первый раз сразу, дальше раз в сутки)."""
+    now = time.time()
+    cur.execute("SELECT id,chat_id,user_id,debt,last_penalty FROM loans WHERE status='active' AND due<?", (now,))
+    for lid, cid, uid, debt, lastp in cur.fetchall():
+        if lastp and now - lastp < DAY: continue
+        pen = max(1, int(debt * CREDIT_PENALTY)); cur.execute("UPDATE loans SET debt=debt+?,last_penalty=? WHERE id=?", (pen, now, lid)); conn.commit()
+        set_score(cid, uid, credit_score(cid, uid) - (50 if not lastp else 25))
+        try: await bot.send_message(cid, f"🏦 {name_of(cid, uid)} просрочил кредит. Штраф {fmt_n(pen)}, долг {fmt_n(debt + pen)}. Рейтинг: {credit_score(cid, uid)}. Верни долг («вернуть кредит») или подай на «банкротство».")
         except Exception: pass
-        await c.answer(); return await croc_begin(cid, c.from_user)
-    g = get_game(cid, "croc")
-    if not g: return await c.answer("Игра закончена.")
-    if c.from_user.id != g["host"]: return await c.answer("Ты не ведущий.", show_alert=True)
-    if act == "see": return await c.answer(f"Твоё слово: {g['word'].upper()}", show_alert=True)
-    if act == "new":
-        if g["rerolls"] >= CROC_REROLLS: return await c.answer(f"Менять слово можно только {CROC_REROLLS} раза.", show_alert=True)
-        g["rerolls"] += 1; g["word"] = random.choice([w for w in CROC_WORDS if w != g["word"]])
-        return await c.answer(f"Новое слово: {g['word'].upper()}", show_alert=True)
-    if act == "giveup":
-        croc_close(g); game_stat_add(cid, g["host"], "croc", False)
-        await c.answer(); await bot.send_message(cid, f"🏳 Ведущий сдался. Слово было «<b>{esc(g['word'])}</b>».")
-
-def croc_filter(m: types.Message):
-    if not m.text or not m.from_user or m.from_user.is_bot: return False
-    g = get_game(m.chat.id, "croc")
-    return bool(g and not m.text.startswith("/") and croc_match(g["word"], m.text))
-@dp.message(F.chat.type.in_({"group", "supergroup"}), croc_filter)
-async def croc_guess(m: types.Message):
-    g = get_game(m.chat.id, "croc"); cid = m.chat.id
-    if not g: return
-    touch(m)
-    if m.from_user.id == g["host"]:                                    # ведущий проболтался
-        croc_close(g); game_stat_add(cid, g["host"], "croc", False)
-        return await m.reply(f"🙊 Ведущий назвал слово «<b>{esc(g['word'])}</b>»! Раунд сгорел. Позор.")
-    croc_close(g); ensure_user(cid, m.from_user)
-    game_stat_add(cid, m.from_user.id, "croc", True); game_stat_add(cid, g["host"], "croc", True)
-    add_logs(cid, m.from_user.id, CROC_REWARD); add_logs(cid, g["host"], CROC_HOST_REWARD)
-    kb = InlineKeyboardBuilder(); kb.button(text="🎤 Хочу вести", callback_data=f"cr:next:{m.from_user.id}")
-    await m.reply(f"🎉 {mention(m.from_user.id, m.from_user.full_name)} угадал: <b>{esc(g['word'])}</b>! +{CROC_REWARD} логсов.\n"
-                  f"Ведущему {esc(g['host_name'])} +{CROC_HOST_REWARD} за актёрство.\nХочешь вести следующий раунд?", reply_markup=kb.as_markup())
-
-# ---------------------------------------------------------------- ВИКТОРИНА
-# (вопрос, верный ответ, неверные...) — варианты перемешиваются при показе
-QUIZ_BANK = [
- ("Столица Австралии?", "Канберра", "Сидней", "Мельбурн", "Перт"),
- ("Сколько планет в Солнечной системе?", "8", "7", "9", "10"),
- ("Самая большая планета Солнечной системы?", "Юпитер", "Сатурн", "Нептун", "Земля"),
- ("Самая маленькая планета Солнечной системы?", "Меркурий", "Марс", "Венера", "Плутон"),
- ("Какая планета известна своими кольцами?", "Сатурн", "Марс", "Венера", "Меркурий"),
- ("Химический символ золота?", "Au", "Ag", "Go", "Fe"),
- ("Формула воды?", "H2O", "CO2", "O2", "NaCl"),
- ("Какой металл жидкий при комнатной температуре?", "Ртуть", "Свинец", "Олово", "Цинк"),
- ("Какой газ преобладает в атмосфере Земли?", "Азот", "Кислород", "Углекислый газ", "Водород"),
- ("Из чего в основном состоит Солнце?", "Водород", "Кислород", "Железо", "Азот"),
- ("Что измеряют в амперах?", "Силу тока", "Напряжение", "Мощность", "Сопротивление"),
- ("Сколько хромосом у человека?", "46", "23", "48", "44"),
- ("Сколько костей в теле взрослого человека?", "206", "186", "250", "300"),
- ("Самое большое животное на Земле?", "Синий кит", "Слон", "Белая акула", "Жираф"),
- ("Самое быстрое животное на суше?", "Гепард", "Лев", "Антилопа", "Лошадь"),
- ("Самая крупная нелетающая птица?", "Страус", "Пингвин", "Эму", "Киви"),
- ("Как называется наука о насекомых?", "Энтомология", "Орнитология", "Ихтиология", "Герпетология"),
- ("Что в переводе с греческого означает слово «динозавр»?", "Ужасный ящер", "Древний зверь", "Большая птица", "Каменный дракон"),
- ("В какую эру жили динозавры?", "Мезозой", "Палеозой", "Кайнозой", "Архей"),
- ("Какой динозавр известен тремя рогами на морде?", "Трицератопс", "Стегозавр", "Диплодок", "Велоцираптор"),
- ("Кто из динозавров носил спинные пластины и шипы на хвосте?", "Стегозавр", "Тираннозавр", "Брахиозавр", "Спинозавр"),
- ("Кто ближайшие ныне живущие родственники динозавров?", "Птицы", "Крокодилы", "Ящерицы", "Черепахи"),
- ("Какой язык программирования назван в честь комик-группы?", "Python", "Java", "Ruby", "Swift"),
- ("Основатель Microsoft?", "Билл Гейтс", "Стив Джобс", "Илон Маск", "Марк Цукерберг"),
- ("Автор «Мастера и Маргариты»?", "Булгаков", "Достоевский", "Чехов", "Гоголь"),
- ("Автор «Преступления и наказания»?", "Достоевский", "Толстой", "Тургенев", "Лермонтов"),
- ("Автор «Войны и мира»?", "Толстой", "Пушкин", "Чехов", "Горький"),
- ("Автор «Евгения Онегина»?", "Пушкин", "Лермонтов", "Некрасов", "Тютчев"),
- ("Автор «Тихого Дона»?", "Шолохов", "Паустовский", "Бунин", "Платонов"),
- ("Автор книг о Гарри Поттере?", "Дж. К. Роулинг", "Дж. Р. Р. Толкин", "Стивен Кинг", "Нил Гейман"),
- ("Кто написал картину «Мона Лиза»?", "Леонардо да Винчи", "Рафаэль", "Микеланджело", "Ван Гог"),
- ("В каком году Гагарин полетел в космос?", "1961", "1957", "1969", "1965"),
- ("В каком году началась Вторая мировая война?", "1939", "1941", "1914", "1936"),
- ("Сколько лет длилась Столетняя война?", "116", "100", "99", "121"),
- ("Первый президент США?", "Джордж Вашингтон", "Авраам Линкольн", "Томас Джефферсон", "Бенджамин Франклин"),
- ("Какая страна подарила США Статую Свободы?", "Франция", "Англия", "Италия", "Испания"),
- ("Какой город был столицей России до 1918 года?", "Санкт-Петербург", "Москва", "Киев", "Нижний Новгород"),
- ("Столица Канады?", "Оттава", "Торонто", "Ванкувер", "Монреаль"),
- ("Столица Турции?", "Анкара", "Стамбул", "Измир", "Анталья"),
- ("Столица Италии?", "Рим", "Милан", "Венеция", "Неаполь"),
- ("Какая гора самая высокая в мире?", "Эверест", "Эльбрус", "Килиманджаро", "Монблан"),
- ("Какой океан самый большой?", "Тихий", "Атлантический", "Индийский", "Северный Ледовитый"),
- ("Самая глубокая впадина Мирового океана?", "Марианская", "Пуэрто-Рико", "Зондская", "Филиппинская"),
- ("Самая длинная река Европы?", "Волга", "Дунай", "Рейн", "Днепр"),
- ("Самый большой материк?", "Евразия", "Африка", "Северная Америка", "Антарктида"),
- ("Какая валюта в Японии?", "Иена", "Юань", "Вона", "Рупия"),
- ("Какого цвета «чёрный ящик» самолёта?", "Оранжевого", "Чёрного", "Красного", "Белого"),
- ("Сколько клеток на шахматной доске?", "64", "36", "81", "100"),
- ("Сколько струн у классической гитары?", "6", "4", "5", "7"),
- ("Сколько секунд в часе?", "3600", "360", "6000", "1800"),
- ("Сколько игроков одной команды на поле в футболе (с вратарём)?", "11", "10", "9", "12"),
- ("Основатель психоанализа?", "Зигмунд Фрейд", "Карл Юнг", "Иван Павлов", "Эрик Берн"),
- ("Что в переводе с греческого означает слово «логос»?", "Слово, смысл", "Тень", "Камень", "Дом"),
-]
-def quiz_kb(opts):
-    kb = InlineKeyboardBuilder()
-    for i, o in enumerate(opts): kb.button(text=o[:40], callback_data=f"qz:{i}")
-    kb.adjust(2); return kb.as_markup()
-async def quiz_loop(g):
-    cid = g["chat_id"]
-    try:
-        qs = random.sample(QUIZ_BANK, min(g["rounds"], len(QUIZ_BANK)))
-        for n, (q, right, *wrong) in enumerate(qs, 1):
-            opts = [right] + list(wrong); random.shuffle(opts)
-            cu = g["cur"] = {"opts": opts, "correct": opts.index(right), "blocked": set(), "ev": asyncio.Event(), "winner": None, "closed": False}
-            msg = await bot.send_message(cid, f"🧠 <b>Вопрос {n}/{len(qs)}</b>\n\n{esc(q)}\n\nПервый верный ответ забирает очко. Ошибся — выбываешь из раунда. ({QUIZ_SEC} сек)", reply_markup=quiz_kb(opts))
-            try: await asyncio.wait_for(cu["ev"].wait(), QUIZ_SEC)
-            except asyncio.TimeoutError: pass
-            cu["closed"] = True
-            try: await msg.edit_reply_markup(reply_markup=None)
-            except Exception: pass
-            w = cu["winner"]
-            if w:
-                g["scores"][w.id][1] += 1
-                await bot.send_message(cid, f"✅ {mention(w.id, w.full_name)} — верно: <b>{esc(right)}</b>! (+1 очко)")
-            else:
-                await bot.send_message(cid, f"⏰ Никто не ответил. Правильно: <b>{esc(right)}</b>.")
-            await asyncio.sleep(2.5)
-        await quiz_finish(g)
-    except asyncio.CancelledError: raise
-    except Exception as e:
-        print(f"Викторина {cid}: {e!r}")
-        try: await bot.send_message(cid, "🧠 Викторина прервана из-за ошибки.")
-        except Exception: pass
-    finally:
-        if GAME_STATE.get(cid) is g: GAME_STATE.pop(cid, None)
-async def quiz_finish(g):
-    cid = g["chat_id"]; board = sorted(g["scores"].items(), key=lambda kv: -kv[1][1])
-    best = board[0][1][1] if board else 0
-    lines = ["🏁 <b>Викторина окончена!</b>\n"]; medals = ["🥇", "🥈", "🥉"]
-    for i, (uid, (name, pts)) in enumerate(board):
-        reward = pts * QUIZ_REWARD
-        if reward: add_logs(cid, uid, reward)
-        game_stat_add(cid, uid, "quiz", best > 0 and pts == best)
-        lines.append(f"{medals[i] if i < 3 else str(i+1)+'.'} {mention(uid, name)} — {pts} оч." + (f" (+{reward} логсов)" if reward else ""))
-    if not board: lines.append("Никто не играл. Скучные вы.")
-    await bot.send_message(cid, "\n".join(lines))
-@dp.message(Command("quiz", "викторина"))
-async def cmd_quiz(m: types.Message, cmd: CommandObject = None):
-    if m.chat.type == "private": return await m.reply("Викторина — только в групповых чатах.")
-    arg = ((cmd.args if cmd else "") or "").strip().lower(); g = get_game(m.chat.id, "quiz")
-    if arg in ("стоп", "отмена", "stop"):
-        if not g: return await m.reply("Викторины нет.")
-        if not await can_stop(m, g["host"]): return await m.reply("Остановить может запустивший или админ.")
-        if g.get("task"): g["task"].cancel()
-        GAME_STATE.pop(m.chat.id, None); return await m.reply("🧠 Викторина остановлена. Очки сгорели.")
-    if g: return await m.reply("🧠 Викторина уже идёт.")
-    if await busy_reply(m): return
-    rounds = int(arg) if arg.isdigit() else QUIZ_ROUNDS_DEFAULT
-    rounds = max(1, min(rounds, QUIZ_ROUNDS_MAX)); ensure_user(m.chat.id, m.from_user)
-    g = {"type": "quiz", "chat_id": m.chat.id, "host": m.from_user.id, "rounds": rounds, "scores": {}, "cur": None, "started": time.time()}
-    GAME_STATE[m.chat.id] = g
-    await m.reply(f"🧠 <b>Викторина!</b> Вопросов: {rounds}. На каждый — {QUIZ_SEC} сек. Очко = {QUIZ_REWARD} логсов. Поехали.")
-    g["task"] = spawn(quiz_loop(g))
-@dp.callback_query(F.data.startswith("qz:"))
-async def quiz_cb(c: types.CallbackQuery):
-    g = get_game(c.message.chat.id, "quiz"); cu = g and g["cur"]
-    if not cu or cu["closed"]: return await c.answer("Раунд уже закончился.")
-    u = c.from_user
-    if u.id in cu["blocked"]: return await c.answer("Ты уже ответил в этом раунде.")
-    ensure_user(c.message.chat.id, u); g["scores"].setdefault(u.id, [u.full_name, 0])
-    if int(c.data[3:]) == cu["correct"]:
-        cu["winner"] = u; cu["closed"] = True; cu["ev"].set(); return await c.answer("✅ Верно!")
-    cu["blocked"].add(u.id); await c.answer("❌ Мимо. Ждёшь следующий вопрос.")
-
-# ---------------------------------------------------------------- БУНКЕР
-BK_CATS = [("prof", "💼 Профессия"), ("bio", "🧬 Биология"), ("health", "❤️ Здоровье"), ("hobby", "🎯 Хобби"),
-           ("bag", "🎒 Багаж"), ("phobia", "😱 Фобия"), ("trait", "🎭 Характер"), ("fact", "📌 Факт")]
-BK_LABEL = dict(BK_CATS)
-BK_CATASTROPHES = [
- ("☄️ Падение астероида", "Поверхность покрыта пылью и огнём. Выходить наружу нельзя минимум несколько лет."),
- ("☢️ Ядерная война", "Радиация снаружи убивает за часы. Бункер — единственное безопасное место."),
- ("🧟 Вирус-зомби", "Снаружи орды заражённых. Бункер герметичен, но припасов мало."),
- ("🌊 Мировой потоп", "Суша под водой. Бункер на холме — последний сухой остров."),
- ("🧊 Ядерная зима", "Вечная мерзлота и тьма. Нужны тепло, еда и люди, которые не сойдут с ума."),
- ("🤖 Восстание машин", "Роботы выкашивают людей. В бункере нет электроники, зато есть шанс."),
- ("🌋 Супервулкан", "Пепел закрыл солнце. Урожаев не будет много лет."),
- ("👽 Вторжение пришельцев", "Они охотятся за тёплыми. Бункер экранирован, но места немного."),
-]
-BK_PROF = ["Врач-хирург", "Повар", "Инженер-строитель", "Учитель", "Программист", "Фермер", "Электрик", "Полицейский", "Психолог", "Биолог", "Военный",
-           "Журналист", "Юрист", "Сантехник", "Музыкант", "Блогер", "Астроном", "Священник", "Фармацевт", "Механик", "Пекарь", "Эколог", "Таксист", "Актёр"]
-BK_HEALTH = ["Абсолютно здоров", "Астма", "Диабет", "Отличная иммунная система", "Слабое зрение", "Хромота", "Аллергия на пыль", "Больное сердце",
-             "Железное здоровье", "Бессонница", "Бесплодие", "Гипертония", "Здоров, но курит", "Мигрени", "Скоро проявится хроническая болезнь"]
-BK_HOBBY = ["Рыбалка", "Шахматы", "Готовка", "Вязание", "Стрельба", "Садоводство", "Игра на гитаре", "Йога", "Радиолюбительство", "Выживание в лесу",
-            "Рисование", "Альпинизм", "Коллекционирование монет", "Танцы", "Покер", "Столярное дело"]
-BK_BAG = ["Аптечка", "Набор семян", "Ружьё с патронами", "Гитара", "Ящик консервов", "Книга «Как выжить»", "Радиоприёмник", "Генератор",
-          "Фильтр для воды", "Набор инструментов", "Тёплый спальник", "Колода карт", "Ящик водки", "Кошка в переноске", "Ноутбук без зарядки", "Рация"]
-BK_PHOBIA = ["Клаустрофобия", "Боязнь темноты", "Боязнь крови", "Боязнь замкнутых людей", "Боязнь микробов", "Боязнь тишины", "Боязнь собак",
-             "Боязнь огня", "Боязнь высоты", "Боязнь толпы", "Боязнь пауков", "Фобий нет"]
-BK_TRAIT = ["Лидер", "Паникёр", "Добряк", "Эгоист", "Хладнокровный", "Болтун", "Скрытный", "Конфликтный", "Оптимист", "Пессимист", "Хитрец", "Трудяга", "Ленивец"]
-BK_FACT = ["Умеет принимать роды", "Сидел в тюрьме", "Знает три языка", "Был в армии", "Скрывает от всех, что он агент", "Умеет чинить что угодно",
-           "Не любит людей", "Любимец детей", "Имеет детей, оставшихся снаружи", "Выиграл в лотерею, но это уже неважно", "Верит в теории заговора", "Ему снятся вещие сны"]
-def years_word(n): return f"{n} год" if n % 10 == 1 and n % 100 != 11 else (f"{n} года" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else f"{n} лет")
-def bk_deal(n):
-    """Карты для n игроков: в каждой категории значения не повторяются."""
-    pick = lambda pool: random.sample(pool, n)
-    cols = {"prof": pick(BK_PROF), "health": pick(BK_HEALTH), "hobby": pick(BK_HOBBY), "bag": pick(BK_BAG),
-            "phobia": pick(BK_PHOBIA), "trait": pick(BK_TRAIT), "fact": pick(BK_FACT)}
-    cards = []
-    for i in range(n):
-        c = {k: v[i] for k, v in cols.items()}
-        c["bio"] = f"{random.choice(['Мужчина', 'Женщина'])}, {years_word(random.randint(18, 75))}"; cards.append(c)
-    return cards
-def bk_get(chat_id): return BUNKER_STATE.get(chat_id)
-def bk_player(g, uid): return next((p for p in g["players"] if p["user_id"] == uid), None)
-def bk_alive(g): return [p for p in g["players"] if p["alive"]]
-def bk_card_text(p, reveal_all=False):
-    lines = [f"{label}: {esc(p['card'][k])}" + (" 👁" if k in p["opened"] and not reveal_all else "") for k, label in BK_CATS]
-    return "\n".join(lines)
-def bk_open_lines(p):
-    return "\n".join(f"  {label}: {esc(p['card'][k])}" for k, label in BK_CATS if k in p["opened"]) or "  — ничего не открыто"
-def bk_kb_lobby():
-    kb = InlineKeyboardBuilder(); kb.button(text="🟢 Войти", callback_data="bk:join"); kb.button(text="🔴 Выйти", callback_data="bk:leave"); kb.button(text="▶️ Старт", callback_data="bk:start")
-    kb.adjust(2, 1); return kb.as_markup()
-def bk_lobby_text(g):
-    return f"☢️ <b>Лобби бункера</b>\nИгроков: {len(g['players'])}/{BUNKER_MAX} (мин. {BUNKER_MIN})\n\n" + ("\n".join(f"• {esc(p['username'])}" for p in g["players"]) or "—")
-def bk_join(g, user):
-    if bk_player(g, user.id): return "Ты уже в игре."
-    if len(g["players"]) >= BUNKER_MAX: return "Мест нет."
-    ensure_user(g["chat_id"], user)
-    g["players"].append({"user_id": user.id, "username": user.full_name, "card": {}, "opened": set(), "alive": True, "round_open": False}); return None
-BK_RULES = (
-    "☢️ <b>Бункер — правила</b>\n\n"
-    f"Случилась катастрофа. В бункере мест вдвое меньше, чем людей. Каждому раздаётся секретная карта: профессия, биология, здоровье, хобби, багаж, фобия, характер, факт (карта приходит в ЛС).\n\n"
-    f"<b>Раунд:</b>\n1. Каждый открывает одну характеристику кнопкой (в 1-м раунде — только профессию). {BUNKER_OPEN_SEC} сек.\n"
-    f"2. Обсуждение — {BUNKER_DISCUSS_SEC} сек: убеждайте, что вы полезнее остальных (или врите).\n"
-    f"3. Голосование — {BUNKER_VOTE_SEC} сек: кого выгнать. При ничьей выбывает случайный из лидеров.\n\n"
-    "Так до тех пор, пока не останется ровно столько людей, сколько мест. Выжившие побеждают.\n"
-    f"Игроков: {BUNKER_MIN}–{BUNKER_MAX}. Команды: бункер создать · войти · выйти · старт · карта · отмена")
-@dp.message(Command("bunker", "бункер"))
-async def cmd_bunker(m: types.Message, cmd: CommandObject = None):
-    if m.chat.type == "private": return await m.reply("Бункер — только в групповых чатах.")
-    args = ((cmd.args if cmd else "") or "").strip().lower(); g = bk_get(m.chat.id)
-    if args in ("правила", "rules", "help"): return await m.reply(BK_RULES)
-    if args in ("создать", "create", "new"):
-        if g: return await m.reply("☢️ Игра уже есть. «бункер отмена» — сбросить.")
-        if await busy_reply(m): return
-        g = BUNKER_STATE[m.chat.id] = {"chat_id": m.chat.id, "host_id": m.from_user.id, "phase": "lobby", "players": [], "round": 0, "votes": {}, "ev": None, "task": None, "places": 0}
-        bk_join(g, m.from_user)
-        return await m.reply(bk_lobby_text(g) + "\n\n<i>Каждому нужно один раз нажать Start у бота в ЛС — туда придёт секретная карта.</i>", reply_markup=bk_kb_lobby())
-    if args in ("войти", "join"):
-        if not g or g["phase"] != "lobby": return await m.reply("Лобби нет. «бункер создать»")
-        err = bk_join(g, m.from_user); return await m.reply(err or f"✅ {mention(m.from_user.id, m.from_user.full_name)} в игре. ({len(g['players'])}/{BUNKER_MAX})", reply_markup=None if err else bk_kb_lobby())
-    if args in ("выйти", "leave"):
-        if not g or g["phase"] != "lobby": return await m.reply("Лобби нет.")
-        g["players"] = [p for p in g["players"] if p["user_id"] != m.from_user.id]; return await m.reply("Ты вышел из лобби.")
-    if args in ("старт", "start", "начать"):
-        if not g or g["phase"] != "lobby": return await m.reply("Лобби нет.")
-        if m.from_user.id != g["host_id"]: return await m.reply("Только создатель.")
-        if len(g["players"]) < BUNKER_MIN: return await m.reply(f"Нужно минимум {BUNKER_MIN}.")
-        return await bk_start(m.chat.id)
-    if args in ("отмена", "стоп", "cancel", "stop"):
-        if not g: return await m.reply("Игры нет.")
-        if not await can_stop(m, g["host_id"]): return await m.reply("Только создатель или админ.")
-        if g.get("task"): g["task"].cancel()
-        BUNKER_STATE.pop(m.chat.id, None); return await m.reply("☢️ Игра отменена.")
-    if args in ("карта", "card"):
-        p = g and bk_player(g, m.from_user.id)
-        if not p or not p["card"]: return await m.reply("У тебя нет карты в этой игре.")
-        return await m.reply("🃏 Карту отправил в ЛС." if await mafia_pm(p["user_id"], "☢️ <b>Твоя карта</b> (👁 — уже открыто)\n\n" + bk_card_text(p)) else "Не могу написать в ЛС — нажми Start у бота.")
-    if g: return await m.reply(f"☢️ <b>Бункер</b> — фаза: {g['phase']}, раунд {g['round']}\nЖивы: " + ", ".join(esc(p["username"]) for p in bk_alive(g)) + (f"\nМест в бункере: {g['places']}" if g["places"] else ""))
-    await m.reply("☢️ <b>Бункер</b>\n\nбункер создать · войти · выйти · старт · карта · отмена · правила\n" f"Игроков: {BUNKER_MIN}–{BUNKER_MAX}. Карты приходят в ЛС — нажми Start у бота.")
-
-async def bk_start(chat_id):
-    g = bk_get(chat_id)
-    if not g or g["phase"] != "lobby": return False
-    g["phase"] = "starting"; bad = []
-    for p in g["players"]:
-        try: await bot.send_chat_action(p["user_id"], "typing")
-        except Exception: bad.append(p)
-    if bad:
-        g["phase"] = "lobby"; me = await bot.get_me()
-        await bot.send_message(chat_id, "☢️ Не могу написать в ЛС: " + ", ".join(esc(p["username"]) for p in bad) + f"\nОткройте @{me.username}, нажмите Start и жмите «Старт» снова.")
-        return False
-    n = len(g["players"]); g["places"] = max(1, n // 2)
-    for p, card in zip(g["players"], bk_deal(n)): p["card"] = card
-    cat_name, cat_desc = random.choice(BK_CATASTROPHES)
-    area, years = random.choice([40, 60, 80, 100, 150, 200]), random.randint(1, 5)
-    supplies = random.choice(["полный склад консервов", "оранжерея и запас воды", "мало еды, но есть генератор", "хороший медпункт", "оружейная комната", "библиотека и мастерская"])
-    await bot.send_message(chat_id, f"{cat_name}\n{cat_desc}\n\n🚪 <b>Бункер:</b> {area} м², припасов на {years} {'год' if years == 1 else 'года' if years < 5 else 'лет'}, {supplies}.\n"
-                                    f"👥 Людей: <b>{n}</b>. Мест в бункере: <b>{g['places']}</b>.\nВыгнать нужно {n - g['places']}. Карты — в ЛС (или кнопка «🃏 Моя карта»).")
-    for p in g["players"]:
-        await mafia_pm(p["user_id"], "☢️ <b>Твоя карта в бункере</b> (👁 — уже открыто всем)\n\n" + bk_card_text(p) + "\n\nНе показывай её раньше времени — открывай характеристики кнопками в чате.")
-    g["task"] = spawn(bk_loop(g)); return True
-def bk_check_open_done(g):
-    if g["phase"] == "open" and all(p["round_open"] for p in bk_alive(g)) and g["ev"]: g["ev"].set()
-async def bk_wait(g, sec):
-    try: await asyncio.wait_for(g["ev"].wait(), sec)
-    except asyncio.TimeoutError: pass
-async def bk_loop(g):
-    cid = g["chat_id"]
-    try:
-        while True:
-            g["round"] += 1; alive = bk_alive(g); first = g["round"] == 1
-            g["phase"] = "open"; g["ev"] = asyncio.Event()
-            for p in alive: p["round_open"] = len(p["opened"]) >= len(BK_CATS)      # всё уже открыто — нечего открывать
-            kb = InlineKeyboardBuilder()
-            for key, label in BK_CATS:
-                if not first or key == "prof": kb.button(text=label, callback_data=f"bk:open:{key}")
-            kb.button(text="🃏 Моя карта", callback_data="bk:card"); kb.adjust(2)
-            await bot.send_message(cid, f"🚪 <b>Раунд {g['round']}</b> · живы: {len(alive)}, мест: {g['places']}\n"
-                                        f"Каждый открывает <b>одну</b> характеристику ({BUNKER_OPEN_SEC} сек)." + (" В первом раунде — профессия." if first else ""), reply_markup=kb.as_markup())
-            bk_check_open_done(g); await bk_wait(g, BUNKER_OPEN_SEC)
-            for p in alive:                                                       # кто не успел — открываем за него
-                if p["round_open"]: continue
-                left = [k for k, _ in BK_CATS if k not in p["opened"]]
-                key = "prof" if first else random.choice(left)
-                p["opened"].add(key); p["round_open"] = True
-                await bot.send_message(cid, f"⏱ {esc(p['username'])} промолчал — открываю за него: <b>{BK_LABEL[key]}</b> — {esc(p['card'][key])}")
-            await bot.send_message(cid, "📋 <b>Что известно:</b>\n" + "\n".join(f"<b>{esc(p['username'])}</b>\n{bk_open_lines(p)}" for p in alive))
-            g["phase"] = "discuss"
-            await bot.send_message(cid, f"🗣 <b>Обсуждение</b> ({BUNKER_DISCUSS_SEC} сек). Кто лишний?"); await asyncio.sleep(BUNKER_DISCUSS_SEC)
-            g["phase"] = "vote"; g["votes"] = {}; g["ev"] = asyncio.Event()
-            vkb = InlineKeyboardBuilder()
-            for p in alive: vkb.button(text=p["username"][:30], callback_data=f"bk:vote:{p['user_id']}")
-            vkb.adjust(1)
-            vm = await bot.send_message(cid, f"🗳 <b>Голосование</b>: кого выгнать из бункера? ({BUNKER_VOTE_SEC} сек)", reply_markup=vkb.as_markup())
-            await bk_wait(g, BUNKER_VOTE_SEC); g["phase"] = "tally"
-            try: await vm.edit_reply_markup(reply_markup=None)
-            except Exception: pass
-            counts = Counter(g["votes"].values())
-            if counts:
-                top = max(counts.values()); leaders = [u for u, c in counts.items() if c == top]
-                tie = len(leaders) > 1
-            else: leaders, tie = [p["user_id"] for p in alive], True
-            out = bk_player(g, random.choice(leaders)); out["alive"] = False
-            tally = ", ".join(f"{esc(bk_player(g, u)['username'])} — {c}" for u, c in counts.most_common()) or "голосов нет"
-            await bot.send_message(cid, f"⚖️ Итоги: {tally}\n" + ("🎲 Ничья (или никто не голосовал) — решил жребий.\n" if tie else "") +
-                                        f"🚪 <b>{esc(out['username'])}</b> выгнан из бункера!\n\n<b>Его карта:</b>\n{bk_card_text(out, True)}")
-            if len(bk_alive(g)) <= g["places"]: return await bk_end(g)
-    except asyncio.CancelledError: raise
-    except Exception as e:
-        print(f"Бункер {cid}: {e!r}")
-        try: await bot.send_message(cid, "☢️ Игра прервана из-за ошибки.")
-        except Exception: pass
-    finally:
-        if BUNKER_STATE.get(cid) is g: BUNKER_STATE.pop(cid, None)
-async def bk_end(g):
-    cid = g["chat_id"]; g["phase"] = "finished"; win = bk_alive(g)
-    for p in g["players"]:
-        w = p["alive"]; game_stat_add(cid, p["user_id"], "bunker", w); add_logs(cid, p["user_id"], BUNKER_REWARD_WIN if w else BUNKER_REWARD_LOSE)
-    await bot.send_message(cid, "🏆 <b>Бункер закрыт!</b>\nВыжили: " + ", ".join(mention(p["user_id"], p["username"]) for p in win) +
-                                f"\n\n💰 Выжившим +{BUNKER_REWARD_WIN} логсов, остальным +{BUNKER_REWARD_LOSE}.")
-    chunk = "📜 <b>Карты выживших:</b>\n"
-    for p in win:
-        part = f"\n<b>{esc(p['username'])}</b>\n{bk_card_text(p, True)}\n"
-        if len(chunk) + len(part) > 3500: await bot.send_message(cid, chunk); chunk = ""
-        chunk += part
-    if chunk: await bot.send_message(cid, chunk)
-
-@dp.callback_query(F.data.startswith("bk:"))
-async def bk_cb(c: types.CallbackQuery):
-    g = bk_get(c.message.chat.id); parts = c.data.split(":"); act = parts[1]; u = c.from_user
-    if not g: return await c.answer("Игры нет.")
-    if act in ("join", "leave", "start"):
-        if g["phase"] != "lobby": return await c.answer("Лобби уже закрыто.")
-        if act == "join":
-            err = bk_join(g, u)
-            if err: return await c.answer(err, show_alert=True)
-            await c.answer("В игре!")
-        elif act == "leave":
-            g["players"] = [p for p in g["players"] if p["user_id"] != u.id]; await c.answer("Вышел.")
-        else:
-            if u.id != g["host_id"]: return await c.answer("Только создатель.", show_alert=True)
-            if len(g["players"]) < BUNKER_MIN: return await c.answer(f"Нужно минимум {BUNKER_MIN}.", show_alert=True)
-            await c.answer("Старт!")
-            if await bk_start(c.message.chat.id):
-                try: await c.message.edit_text("🎬 Игра началась! Карты — в ЛС.")
-                except Exception: pass
-            return
-        try: await c.message.edit_text(bk_lobby_text(g), reply_markup=bk_kb_lobby())
-        except Exception: pass
-        return
-    p = bk_player(g, u.id)
-    if not p or not p["card"]: return await c.answer("Ты не в этой игре.", show_alert=True)
-    if act == "card":
-        ok = await mafia_pm(u.id, "☢️ <b>Твоя карта</b> (👁 — уже открыто)\n\n" + bk_card_text(p))
-        return await c.answer("Карта в ЛС." if ok else "Не могу написать в ЛС — нажми Start у бота.", show_alert=not ok)
-    if not p["alive"]: return await c.answer("Ты выбыл.", show_alert=True)
-    if act == "open":
-        key = parts[2]
-        if g["phase"] != "open": return await c.answer("Сейчас нельзя открывать.")
-        if p["round_open"]: return await c.answer("В этом раунде ты уже открывался.", show_alert=True)
-        if g["round"] == 1 and key != "prof": return await c.answer("В первом раунде открывается только профессия.", show_alert=True)
-        if key not in p["card"] or key in p["opened"]: return await c.answer("Это уже открыто.", show_alert=True)
-        p["opened"].add(key); p["round_open"] = True
-        await c.answer("Открыто!"); await bot.send_message(c.message.chat.id, f"🔓 {esc(p['username'])} открывает: <b>{BK_LABEL[key]}</b> — {esc(p['card'][key])}")
-        return bk_check_open_done(g)
-    if act == "vote":
-        if g["phase"] != "vote": return await c.answer("Голосование закрыто.")
-        tid = int(parts[2]); t = bk_player(g, tid)
-        if not t or not t["alive"]: return await c.answer("Он уже выбыл.")
-        if tid == u.id: return await c.answer("За себя голосовать нельзя.", show_alert=True)
-        g["votes"][u.id] = tid; await c.answer(f"Голос против {t['username']} принят.")
-        if len(g["votes"]) >= len(bk_alive(g)) and g["ev"]: g["ev"].set()
 
 # ---------- Подсчёт активности (должен быть последним message-хендлером) ----------
+# Хештег поста: #Иван — берётся из одобренной анкеты. Засчитывается в любой беседе, где есть бот
+POST_TAG_RE = re.compile(r"#(\w{1,60})")
+def norm_tag(s):
+    return (s or "").strip().lower().lstrip("#").strip()
+async def hashtag_post(m):
+    """Пост с #хештегом из анкеты. Главная беседа сетки задана — пост засчитывается ей, где бы он ни был отправлен (даже в молчащей беседе). Не задана — в той же беседе."""
+    u = m.from_user; text = m.text or m.caption or ""
+    if not u or u.is_bot or not text or text.startswith("/"): return
+    src = m.chat.id; mc = main_chat(); target = mc or src
+    for tg in {norm_tag(x) for x in POST_TAG_RE.findall(text)}:
+        cur.execute("SELECT 1 FROM hashtags WHERE tag=? AND user_id=?", (tg, u.id))
+        if not cur.fetchone(): continue
+        if target != src:                                   # игрок должен быть в главной беседе
+            try:
+                if (await bot.get_chat_member(target, u.id)).status in ("left", "kicked"): return
+            except Exception: return
+        if not count_post_message(src, m.message_id): return        # дедуп по исходной беседе
+        ensure_user(target, u)
+        cur.execute("UPDATE users SET post_count=post_count+1 WHERE chat_id=? AND user_id=?", (target, u.id)); conn.commit()
+        await notify_owner_post(m.chat, u, f" (#{tg}{' → в главную' if target != src else ''})", get_user(target, u.id)[7], m.message_id)
+        return
+
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def track(m: types.Message):
     u = m.from_user
@@ -3085,8 +3259,12 @@ async def track(m: types.Message):
     text = m.text or m.caption or ""
     if not text or text.startswith("/"): return
     ensure_user(m.chat.id, u); now = time.time()
-    # посты НЕ считаются автоматически — их засчитывает админ командой «пост»; тут только отметка активности
-    cur.execute("UPDATE users SET last_active=? WHERE chat_id=? AND user_id=?", (now, m.chat.id, u.id)); conn.commit()
+    cur.execute("UPDATE users SET last_active=? WHERE chat_id=? AND user_id=?", (now, m.chat.id, u.id))
+    # статистика сообщений по дням (топ дня/недели/месяца/всего, норма на чистке)
+    cur.execute("INSERT INTO msg_stats(chat_id,user_id,day,cnt) VALUES(?,?,?,1) ON CONFLICT(chat_id,user_id,day) DO UPDATE SET cnt=cnt+1", (m.chat.id, u.id, today_str()))
+    conn.commit()
+    # пост с хештегом #… из анкеты засчитывается в норму постов автоматически (раз на сообщение)
+    await hashtag_post(m)
     # самопроизвольный подкат раз в PICKUP_EVERY сообщений (с шансом PICKUP_CHANCE)
     n = pickup_counter.get(m.chat.id, 0) + 1
     if n >= PICKUP_EVERY:
@@ -3099,7 +3277,7 @@ async def track(m: types.Message):
 async def hourly_check():
     now = time.time(); cur.execute("SELECT chat_id FROM chats")
     for (chat_id,) in cur.fetchall():
-        if cleanup_active(chat_id): continue    # чат закрыт на чистку — кики не трогаем
+        if cleanup_active(chat_id) or is_silent(chat_id): continue    # чат закрыт на чистку / неглавная беседа сетки — кики не трогаем
         admins = await admin_ids(chat_id)      # один запрос на чат, а не на каждого юзера
         if admins is None: continue            # чат недоступен — никого не трогаем
         cur.execute("SELECT user_id,tg_name,rp_nick,anketa_deadline,anketa_done,rest_until,last_active,last_ping FROM users WHERE chat_id=? AND left_chat=0", (chat_id,))
@@ -3125,6 +3303,7 @@ async def hourly_check():
 async def sunday_cleanup():
     cur.execute("SELECT chat_id FROM chats"); chats = [r[0] for r in cur.fetchall()]
     for cid in chats:
+        if is_silent(cid): continue
         try: await start_cleanup(cid)
         except Exception as e: print(f"Чистка {cid}:{e}")
 
@@ -3132,6 +3311,7 @@ async def monday_close():
     """Страховка: если админы забыли закончить чистку — в понедельник 00:00 открываем чат и начинаем неделю."""
     cur.execute("SELECT chat_id FROM cleanup_state"); chats = [r[0] for r in cur.fetchall()]
     for cid in chats:
+        if is_silent(cid): continue
         try: await end_cleanup(cid)
         except Exception as e: print(f"Закрытие чистки {cid}:{e}")
 
@@ -3142,47 +3322,20 @@ async def remind_check():
         except Exception: pass
         cur.execute("UPDATE reminders SET done=1 WHERE id=?", (rid,)); conn.commit()
 
-async def birthday_check():
-    """Раз в час (с 09:00 МСК): у кого сегодня ДР — созываем всех поздравить и дарим логсы. bday_sent защищает от повторов."""
-    now = datetime.datetime.now(MSK)
-    if now.hour < BDAY_HOUR: return
-    leap = now.year % 4 == 0 and (now.year % 100 != 0 or now.year % 400 == 0)
-    cur.execute("SELECT chat_id FROM chats"); chats = [r[0] for r in cur.fetchall()]
-    for cid in chats:
-        try:
-            cur.execute("SELECT user_id,birthday FROM users WHERE chat_id=? AND left_chat=0 AND birthday!=''", (cid,))
-            fresh = []
-            for uid, b in cur.fetchall():
-                p = parse_bday(b)
-                if not p: continue
-                d, mo, y = p
-                today = (d, mo) == (now.day, now.month) or (not leap and (d, mo) == (29, 2) and (now.day, now.month) == (28, 2))
-                if not today: continue
-                cur.execute("SELECT 1 FROM bday_sent WHERE chat_id=? AND user_id=? AND year=?", (cid, uid, now.year))
-                if cur.fetchone(): continue
-                cur.execute("INSERT OR IGNORE INTO bday_sent(chat_id,user_id,year) VALUES(?,?,?)", (cid, uid, now.year)); conn.commit()
-                fresh.append((uid, now.year - y if y else None))
-            if not fresh: continue
-            for uid, _ in fresh: add_logs(cid, uid, BDAY_GIFT)
-            names = "\n".join(f"🎂 {name_of(cid, uid)}" + (f" — исполняется {years_word(age)}!" if age else "") for uid, age in fresh)
-            head = "🎉 <b>Сегодня день рождения!</b>" if len(fresh) == 1 else "🎉 <b>Сегодня сразу несколько именинников!</b>"
-            await summon(cid, f"{head}\n{names}\n\n🦇 Созываю всех: быстро пишите поздравления, тёплые слова или хотя бы стикер. "
-                              f"От меня подарок: {BDAY_GIFT} логсов. Мне не жалко.", exclude={uid for uid, _ in fresh})
-        except Exception as e: print(f"ДР {cid}: {e!r}")
-
 # ---------- Запуск ----------
 async def main():
+    global BOT_USERNAME
+    try: BOT_USERNAME = (await bot.get_me()).username or ""
+    except Exception as e: print(f"get_me: {e}")
     sched = AsyncIOScheduler(timezone=MSK)
     sched.add_job(hourly_check, "interval", hours=1)
     sched.add_job(sunday_cleanup, "cron", day_of_week="sun", hour=17, minute=0)
     sched.add_job(monday_close, "cron", day_of_week="mon", hour=0, minute=0)
     sched.add_job(remind_check, "interval", minutes=1)
-    sched.add_job(birthday_check, "cron", minute=5)      # каждый час в :05, фактически срабатывает после BDAY_HOUR
+    sched.add_job(loans_check, "interval", hours=1)
     sched.start()
     print("🦇 Логос запущен. Мне лень, но я работаю.")
     await bot.delete_webhook(drop_pending_updates=False)
-    try: await birthday_check()                           # догоняем, если бот был выключен в момент ДР
-    except Exception as e: print(f"ДР при старте: {e!r}")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":

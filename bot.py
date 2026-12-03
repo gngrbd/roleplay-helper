@@ -1,4 +1,4 @@
-import aiohttp, asyncio, datetime, html, json, os, random, re, secrets, sqlite3, time
+import aiohttp, asyncio, datetime, html, json, os, psycopg2, random, re, secrets, time
 from collections import Counter
 from zoneinfo import ZoneInfo
 from aiogram import Bot, Dispatcher, BaseMiddleware, types, F
@@ -55,63 +55,127 @@ class MutedBot(Bot):
         return await super().__call__(method, request_timeout=request_timeout)
 bot = MutedBot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher(storage=MemoryStorage())
-conn = sqlite3.connect("rp_bot.db"); cur = conn.cursor()
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL:
+    raise SystemExit("Задай DATABASE_URL в переменных окружения (строка подключения PostgreSQL).")
 
-# ---------- БД ----------
-cur.executescript("""
-CREATE TABLE IF NOT EXISTS users (chat_id INTEGER,user_id INTEGER,tg_name TEXT,rp_nick TEXT,anketa_deadline REAL,anketa_done INTEGER DEFAULT 0,rest_until REAL DEFAULT 0,last_rest_taken REAL DEFAULT 0,flood_count INTEGER DEFAULT 0,post_count INTEGER DEFAULT 0,last_post_note TEXT DEFAULT 'Нет отметки',last_active REAL,warns INTEGER DEFAULT 0,partner_id INTEGER DEFAULT 0,last_ping REAL DEFAULT 0,left_chat INTEGER DEFAULT 0,bio TEXT DEFAULT '',birthday TEXT DEFAULT '',city TEXT DEFAULT '',title TEXT DEFAULT '',rank TEXT DEFAULT '',rp_enabled INTEGER DEFAULT 1,balance INTEGER DEFAULT 0,rep INTEGER DEFAULT 0,PRIMARY KEY (chat_id,user_id));
-CREATE TABLE IF NOT EXISTS chats (chat_id INTEGER PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS punishments (id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,user_id INTEGER,kind TEXT,reason TEXT,issued_by INTEGER,issued_at REAL,until REAL DEFAULT 0,active INTEGER DEFAULT 1);
-CREATE TABLE IF NOT EXISTS family (chat_id INTEGER,parent INTEGER,child INTEGER,PRIMARY KEY (chat_id,parent,child));
-CREATE TABLE IF NOT EXISTS admins (chat_id INTEGER,user_id INTEGER,level INTEGER,PRIMARY KEY (chat_id,user_id));
-CREATE TABLE IF NOT EXISTS jokes (id INTEGER PRIMARY KEY AUTOINCREMENT,text TEXT);
-CREATE TABLE IF NOT EXISTS quotes_lib (id INTEGER PRIMARY KEY AUTOINCREMENT,text TEXT);
-CREATE TABLE IF NOT EXISTS reminders (id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,user_id INTEGER,text TEXT,due REAL,done INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS grid (chat_id INTEGER PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS rp_sorols (chat_id INTEGER,user_a INTEGER,user_b INTEGER,created REAL,PRIMARY KEY (chat_id,user_a,user_b));
-CREATE TABLE IF NOT EXISTS rp_marriages (chat_id INTEGER,user_a INTEGER,user_b INTEGER,created REAL,PRIMARY KEY (chat_id,user_a,user_b));
-CREATE TABLE IF NOT EXISTS deferrals (id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,user_id INTEGER,reason TEXT,status TEXT DEFAULT 'pending',requested REAL,decided_by INTEGER DEFAULT 0,days INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS cleanup_state (chat_id INTEGER PRIMARY KEY,started REAL,perms TEXT DEFAULT '');
-CREATE TABLE IF NOT EXISTS awards (id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,user_id INTEGER,name TEXT,issued_by INTEGER,issued_at REAL);
-CREATE TABLE IF NOT EXISTS mafia_stats (user_id INTEGER PRIMARY KEY,games INTEGER DEFAULT 0,wins INTEGER DEFAULT 0);
-""")
-# миграция: отдельное поле для /daily (раньше использовался last_active, из-за чего дейли не работал)
-if "last_daily" not in {r[1] for r in cur.execute("PRAGMA table_info(users)")}:
-    cur.execute("ALTER TABLE users ADD COLUMN last_daily REAL DEFAULT 0")
-conn.commit()
-# тег (виден в топе и ставится в Телеграме) и @username (чтобы находить игрока по «@ник»)
-_cols = {r[1] for r in cur.execute("PRAGMA table_info(users)")}
-if "tag" not in _cols: cur.execute("ALTER TABLE users ADD COLUMN tag TEXT DEFAULT ''")
-if "username" not in _cols: cur.execute("ALTER TABLE users ADD COLUMN username TEXT DEFAULT ''")
-conn.commit()
-# дата вступления (для статуса «нью»); у старых записей берём из срока анкеты
-if "joined" not in {r[1] for r in cur.execute("PRAGMA table_info(users)")}:
-    cur.execute("ALTER TABLE users ADD COLUMN joined REAL DEFAULT 0")
-    cur.execute("UPDATE users SET joined=COALESCE(anketa_deadline-?,0)", (ANKETA_DAYS*DAY,))
-conn.commit()
+class PgConn:
+    """Тонкая обёртка над psycopg2: автопереподключение (важно для Neon) и rollback при ошибке."""
+    def __init__(self, dsn):
+        self.dsn = dsn
+        self._conn = None
+        self._connect()
 
-# миграция: старые пары из users.partner_id считаем соролами (брак и сорольство раньше были смешаны)
-for _cid, _a, _b in cur.execute("SELECT chat_id,user_id,partner_id FROM users WHERE partner_id>0").fetchall():
-    _x, _y = (_a, _b) if _a < _b else (_b, _a)
-    cur.execute("INSERT OR IGNORE INTO rp_sorols(chat_id,user_a,user_b,created) VALUES(?,?,?,?)", (_cid, _x, _y, time.time()))
-cur.execute("UPDATE users SET partner_id=0 WHERE partner_id>0"); conn.commit()
+    def _connect(self):
+        self._conn = psycopg2.connect(self.dsn)
+        self._conn.autocommit = False
 
-# ---- новые таблицы и поля (сообщения, личные рпд, кредиты, отношения, анкеты, хештеги) ----
-cur.executescript("""
-CREATE TABLE IF NOT EXISTS msg_stats (chat_id INTEGER,user_id INTEGER,day TEXT,cnt INTEGER DEFAULT 0,PRIMARY KEY (chat_id,user_id,day));
-CREATE TABLE IF NOT EXISTS vips (chat_id INTEGER,user_id INTEGER,until REAL DEFAULT 0,PRIMARY KEY (chat_id,user_id));
-CREATE TABLE IF NOT EXISTS custom_rpd (id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,user_id INTEGER,name TEXT,emoji TEXT,text TEXT);
-CREATE TABLE IF NOT EXISTS loans (id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,user_id INTEGER,principal INTEGER,debt INTEGER,taken REAL,due REAL,last_penalty REAL DEFAULT 0,status TEXT DEFAULT 'active');
-CREATE TABLE IF NOT EXISTS bonds (chat_id INTEGER,user_a INTEGER,user_b INTEGER,points INTEGER DEFAULT 0,day TEXT DEFAULT '',day_gain INTEGER DEFAULT 0,PRIMARY KEY (chat_id,user_a,user_b));
-CREATE TABLE IF NOT EXISTS anketas (id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,user_id INTEGER,fio TEXT,age TEXT,charac TEXT,role TEXT,bio TEXT,head TEXT,hashtag TEXT,username TEXT,photos TEXT DEFAULT '[]',status TEXT DEFAULT 'pending',url TEXT DEFAULT '',created REAL);
-CREATE TABLE IF NOT EXISTS hashtags (chat_id INTEGER,tag TEXT,user_id INTEGER,anketa_id INTEGER,PRIMARY KEY (chat_id,tag));
-CREATE TABLE IF NOT EXISTS counted_posts (chat_id INTEGER,message_id INTEGER,PRIMARY KEY (chat_id,message_id));
-CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY,v TEXT);
-""")
-_cols = {r[1] for r in cur.execute("PRAGMA table_info(users)")}
-for _c, _d in (("credit_score", f"INTEGER DEFAULT {CREDIT_START}"), ("bankrupt_until", "REAL DEFAULT 0"),
-               ("job", "TEXT DEFAULT ''"), ("last_work", "REAL DEFAULT 0")):
-    if _c not in _cols: cur.execute(f"ALTER TABLE users ADD COLUMN {_c} {_d}")
+    def ensure(self):
+        if self._conn is None or self._conn.closed:
+            self._connect()
+        return self._conn
+
+    def commit(self):
+        try:
+            self.ensure().commit()
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            self._connect()
+
+    def rollback(self):
+        try:
+            if self._conn and not self._conn.closed:
+                self._conn.rollback()
+        except Exception:
+            pass
+
+    def cursor(self):
+        return PgCursor(self)
+
+
+class PgCursor:
+    def __init__(self, pg: PgConn):
+        self.pg = pg
+        self._cur = pg.ensure().cursor()
+        self.rowcount = 0
+
+    def execute(self, sql, params=None):
+        for attempt in range(2):
+            try:
+                self._cur = self.pg.ensure().cursor()
+                self._cur.execute(sql, params)
+                self.rowcount = self._cur.rowcount
+                return self
+            except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                if attempt == 0:
+                    self.pg._connect()
+                    continue
+                raise
+            except Exception:
+                self.pg.rollback()
+                raise
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+
+conn = PgConn(DATABASE_URL)
+cur = conn.cursor()
+
+# ---------- БД (PostgreSQL) ----------
+_SCHEMA = [
+    f"""CREATE TABLE IF NOT EXISTS users (
+        chat_id BIGINT, user_id BIGINT, tg_name TEXT, rp_nick TEXT,
+        anketa_deadline DOUBLE PRECISION, anketa_done INTEGER DEFAULT 0,
+        rest_until DOUBLE PRECISION DEFAULT 0, last_rest_taken DOUBLE PRECISION DEFAULT 0,
+        flood_count INTEGER DEFAULT 0, post_count INTEGER DEFAULT 0,
+        last_post_note TEXT DEFAULT 'Нет отметки', last_active DOUBLE PRECISION,
+        warns INTEGER DEFAULT 0, partner_id BIGINT DEFAULT 0,
+        last_ping DOUBLE PRECISION DEFAULT 0, left_chat INTEGER DEFAULT 0,
+        bio TEXT DEFAULT '', birthday TEXT DEFAULT '', city TEXT DEFAULT '',
+        title TEXT DEFAULT '', rank TEXT DEFAULT '', rp_enabled INTEGER DEFAULT 1,
+        balance INTEGER DEFAULT 0, rep INTEGER DEFAULT 0,
+        last_daily DOUBLE PRECISION DEFAULT 0, tag TEXT DEFAULT '',
+        username TEXT DEFAULT '', joined DOUBLE PRECISION DEFAULT 0,
+        credit_score INTEGER DEFAULT {CREDIT_START}, bankrupt_until DOUBLE PRECISION DEFAULT 0,
+        job TEXT DEFAULT '', last_work DOUBLE PRECISION DEFAULT 0,
+        PRIMARY KEY (chat_id, user_id)
+    )""",
+    "CREATE TABLE IF NOT EXISTS chats (chat_id BIGINT PRIMARY KEY)",
+    """CREATE TABLE IF NOT EXISTS punishments (
+        id SERIAL PRIMARY KEY, chat_id BIGINT, user_id BIGINT, kind TEXT,
+        reason TEXT, issued_by BIGINT, issued_at DOUBLE PRECISION,
+        until DOUBLE PRECISION DEFAULT 0, active INTEGER DEFAULT 1
+    )""",
+    "CREATE TABLE IF NOT EXISTS family (chat_id BIGINT, parent BIGINT, child BIGINT, PRIMARY KEY (chat_id, parent, child))",
+    "CREATE TABLE IF NOT EXISTS admins (chat_id BIGINT, user_id BIGINT, level INTEGER, PRIMARY KEY (chat_id, user_id))",
+    "CREATE TABLE IF NOT EXISTS jokes (id SERIAL PRIMARY KEY, text TEXT)",
+    "CREATE TABLE IF NOT EXISTS quotes_lib (id SERIAL PRIMARY KEY, text TEXT)",
+    "CREATE TABLE IF NOT EXISTS reminders (id SERIAL PRIMARY KEY, chat_id BIGINT, user_id BIGINT, text TEXT, due DOUBLE PRECISION, done INTEGER DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS grid (chat_id BIGINT PRIMARY KEY)",
+    "CREATE TABLE IF NOT EXISTS rp_sorols (chat_id BIGINT, user_a BIGINT, user_b BIGINT, created DOUBLE PRECISION, PRIMARY KEY (chat_id, user_a, user_b))",
+    "CREATE TABLE IF NOT EXISTS rp_marriages (chat_id BIGINT, user_a BIGINT, user_b BIGINT, created DOUBLE PRECISION, PRIMARY KEY (chat_id, user_a, user_b))",
+    "CREATE TABLE IF NOT EXISTS deferrals (id SERIAL PRIMARY KEY, chat_id BIGINT, user_id BIGINT, reason TEXT, status TEXT DEFAULT 'pending', requested DOUBLE PRECISION, decided_by BIGINT DEFAULT 0, days INTEGER DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS cleanup_state (chat_id BIGINT PRIMARY KEY, started DOUBLE PRECISION, perms TEXT DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS awards (id SERIAL PRIMARY KEY, chat_id BIGINT, user_id BIGINT, name TEXT, issued_by BIGINT, issued_at DOUBLE PRECISION)",
+    "CREATE TABLE IF NOT EXISTS mafia_stats (user_id BIGINT PRIMARY KEY, games INTEGER DEFAULT 0, wins INTEGER DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS msg_stats (chat_id BIGINT, user_id BIGINT, day TEXT, cnt INTEGER DEFAULT 0, PRIMARY KEY (chat_id, user_id, day))",
+    "CREATE TABLE IF NOT EXISTS vips (chat_id BIGINT, user_id BIGINT, until DOUBLE PRECISION DEFAULT 0, PRIMARY KEY (chat_id, user_id))",
+    "CREATE TABLE IF NOT EXISTS custom_rpd (id SERIAL PRIMARY KEY, chat_id BIGINT, user_id BIGINT, name TEXT, emoji TEXT, text TEXT)",
+    "CREATE TABLE IF NOT EXISTS loans (id SERIAL PRIMARY KEY, chat_id BIGINT, user_id BIGINT, principal INTEGER, debt INTEGER, taken DOUBLE PRECISION, due DOUBLE PRECISION, last_penalty DOUBLE PRECISION DEFAULT 0, status TEXT DEFAULT 'active')",
+    "CREATE TABLE IF NOT EXISTS bonds (chat_id BIGINT, user_a BIGINT, user_b BIGINT, points INTEGER DEFAULT 0, day TEXT DEFAULT '', day_gain INTEGER DEFAULT 0, PRIMARY KEY (chat_id, user_a, user_b))",
+    "CREATE TABLE IF NOT EXISTS anketas (id SERIAL PRIMARY KEY, chat_id BIGINT, user_id BIGINT, fio TEXT, age TEXT, charac TEXT, role TEXT, bio TEXT, head TEXT, hashtag TEXT, username TEXT, photos TEXT DEFAULT '[]', status TEXT DEFAULT 'pending', url TEXT DEFAULT '', created DOUBLE PRECISION)",
+    "CREATE TABLE IF NOT EXISTS hashtags (chat_id BIGINT, tag TEXT, user_id BIGINT, anketa_id INTEGER, PRIMARY KEY (chat_id, tag))",
+    "CREATE TABLE IF NOT EXISTS counted_posts (chat_id BIGINT, message_id BIGINT, PRIMARY KEY (chat_id, message_id))",
+    "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)",
+    "CREATE TABLE IF NOT EXISTS banners (user_id BIGINT PRIMARY KEY, file_id TEXT)",
+    "CREATE TABLE IF NOT EXISTS bunker_stats (user_id BIGINT PRIMARY KEY, games INTEGER DEFAULT 0, wins INTEGER DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS game_stats (user_id BIGINT, game TEXT, games INTEGER DEFAULT 0, wins INTEGER DEFAULT 0, PRIMARY KEY (user_id, game))",
+]
+for _sql in _SCHEMA:
+    cur.execute(_sql)
 conn.commit()
 
 QUOTES = [
@@ -484,7 +548,7 @@ def days_word(n):
 def clip(s, n=300): return (s or "").strip()[:n]
 
 def db_admin(chat_id, uid):
-    cur.execute("SELECT 1 FROM admins WHERE chat_id=? AND user_id=? AND level>0", (chat_id, uid))
+    cur.execute("SELECT 1 FROM admins WHERE chat_id=%s AND user_id=%s AND level>0", (chat_id, uid))
     return cur.fetchone() is not None
 async def is_admin(chat_id, uid):
     """Владелец бота, мод из /promote или админ/создатель в Telegram."""
@@ -504,27 +568,27 @@ async def admin_ids(chat_id):
     try:
         ids = {a.user.id for a in await bot.get_chat_administrators(chat_id)}
     except Exception: return None
-    cur.execute("SELECT user_id FROM admins WHERE chat_id=? AND level>0", (chat_id,))
+    cur.execute("SELECT user_id FROM admins WHERE chat_id=%s AND level>0", (chat_id,))
     return ids | {r[0] for r in cur.fetchall()} | {OWNER_ID}
 
 def ensure_user(chat_id, user):
     if user.is_bot: return
     now = time.time()
-    cur.execute("INSERT OR IGNORE INTO chats(chat_id) VALUES(?)", (chat_id,))
-    cur.execute("INSERT OR IGNORE INTO users(chat_id,user_id,tg_name,anketa_deadline,last_active,joined) VALUES(?,?,?,?,?,?)",
+    cur.execute("INSERT INTO chats(chat_id) VALUES(%s) ON CONFLICT DO NOTHING", (chat_id,))
+    cur.execute("INSERT INTO users(chat_id,user_id,tg_name,anketa_deadline,last_active,joined) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                 (chat_id, user.id, user.full_name, now + ANKETA_DAYS*DAY, now, now))
-    cur.execute("UPDATE users SET tg_name=?,username=COALESCE(NULLIF(?,''),username),left_chat=0 WHERE chat_id=? AND user_id=?",
+    cur.execute("UPDATE users SET tg_name=%s,username=COALESCE(NULLIF(%s,''),username),left_chat=0 WHERE chat_id=%s AND user_id=%s",
                 (user.full_name, (user.username or "").lower(), chat_id, user.id))
     conn.commit()
 def get_user(chat_id, uid):
-    cur.execute("SELECT tg_name,rp_nick,anketa_deadline,anketa_done,rest_until,last_rest_taken,flood_count,post_count,last_post_note,last_active,warns,partner_id,bio,birthday,city,title,rank,rp_enabled,balance,rep FROM users WHERE chat_id=? AND user_id=?", (chat_id, uid))
+    cur.execute("SELECT tg_name,rp_nick,anketa_deadline,anketa_done,rest_until,last_rest_taken,flood_count,post_count,last_post_note,last_active,warns,partner_id,bio,birthday,city,title,rank,rp_enabled,balance,rep FROM users WHERE chat_id=%s AND user_id=%s", (chat_id, uid))
     return cur.fetchone()
 def add_logs(chat_id, uid, amt):
-    cur.execute("UPDATE users SET balance=balance+? WHERE chat_id=? AND user_id=?", (amt, chat_id, uid)); conn.commit()
+    cur.execute("UPDATE users SET balance=balance+%s WHERE chat_id=%s AND user_id=%s", (amt, chat_id, uid)); conn.commit()
 def set_field(chat_id, uid, field, value):
-    cur.execute(f"UPDATE users SET {field}=? WHERE chat_id=? AND user_id=?", (value, chat_id, uid)); conn.commit()
+    cur.execute(f"UPDATE users SET {field}=%s WHERE chat_id=%s AND user_id=%s", (value, chat_id, uid)); conn.commit()
 def name_of(chat_id, uid):
-    cur.execute("SELECT tg_name,rp_nick FROM users WHERE chat_id=? AND user_id=?", (chat_id, uid)); r = cur.fetchone()
+    cur.execute("SELECT tg_name,rp_nick FROM users WHERE chat_id=%s AND user_id=%s", (chat_id, uid)); r = cur.fetchone()
     return mention(uid, r[0], r[1]) if r else mention(uid, str(uid))
 def reply_target(m):
     """Пользователь из реплая (не бот) или None."""
@@ -550,7 +614,7 @@ def pick_target(m, args, lead_only=False):
     if mm and lead_only and reply_target(m) and args[:mm.start()].strip(): mm = None
     if mm:
         rest = (args[:mm.start()] + " " + args[mm.end():]).strip()
-        cur.execute("SELECT user_id,tg_name FROM users WHERE chat_id=? AND username=?", (m.chat.id, mm.group(1).lower())); r = cur.fetchone()
+        cur.execute("SELECT user_id,tg_name FROM users WHERE chat_id=%s AND username=%s", (m.chat.id, mm.group(1).lower())); r = cur.fetchone()
         return (r[0], r[1], rest) if r else (0, mm.group(0), rest)
     t = reply_target(m)
     if t: ensure_user(m.chat.id, t); return t.id, t.full_name, args
@@ -570,10 +634,10 @@ def pick_targets(m, args):
     for mm in re.finditer(r"@([A-Za-z0-9_]{3,32})|(?<![\w@])(\d{6,})(?!\w)", s):
         if mm.group(1):
             if _skip_me(mm.group(1)): continue
-            cur.execute("SELECT user_id,tg_name FROM users WHERE chat_id=? AND username=?", (m.chat.id, mm.group(1).lower())); r = cur.fetchone()
+            cur.execute("SELECT user_id,tg_name FROM users WHERE chat_id=%s AND username=%s", (m.chat.id, mm.group(1).lower())); r = cur.fetchone()
             found.append((mm.start(), r[0], r[1]) if r else (mm.start(), 0, mm.group(0)))
         else:
-            uid = int(mm.group(2)); cur.execute("SELECT tg_name FROM users WHERE chat_id=? AND user_id=?", (m.chat.id, uid)); r = cur.fetchone()
+            uid = int(mm.group(2)); cur.execute("SELECT tg_name FROM users WHERE chat_id=%s AND user_id=%s", (m.chat.id, uid)); r = cur.fetchone()
             found.append((mm.start(), uid, r[0] if r else str(uid)))
     found.sort(key=lambda x: x[0]); out = []; seen = set()
     for _, uid, nm in found:
@@ -592,7 +656,7 @@ async def resolve(m, args, lead_only=True):
     if uid is None:
         first, _, tail = (args or "").strip().partition(" ")
         if first.isdigit() and len(first) >= 6:
-            uid = int(first); cur.execute("SELECT tg_name FROM users WHERE chat_id=? AND user_id=?", (m.chat.id, uid)); r = cur.fetchone()
+            uid = int(first); cur.execute("SELECT tg_name FROM users WHERE chat_id=%s AND user_id=%s", (m.chat.id, uid)); r = cur.fetchone()
             return uid, (r[0] if r else str(uid)), tail.strip()
         await m.reply(NO_TARGET); return None
     return uid, name, rest
@@ -603,14 +667,14 @@ async def target_or_self(m, rest):
     if uid is None:
         first, _, tail = (rest or "").strip().partition(" ")
         if first.isdigit() and len(first) >= 6:
-            uid = int(first); cur.execute("SELECT tg_name FROM users WHERE chat_id=? AND user_id=?", (m.chat.id, uid)); rr = cur.fetchone()
+            uid = int(first); cur.execute("SELECT tg_name FROM users WHERE chat_id=%s AND user_id=%s", (m.chat.id, uid)); rr = cur.fetchone()
             return uid, (rr[0] if rr else str(uid)), tail.strip()
         ensure_user(m.chat.id, m.from_user); return m.from_user.id, m.from_user.full_name, (rest or "").strip()
     return uid, name, r
 
 def fmt_n(n): return f"{int(n):,}".replace(",", " ")
 def rp_name_id(cid, uid, fallback=""):
-    cur.execute("SELECT rp_nick,tg_name FROM users WHERE chat_id=? AND user_id=?", (cid, uid)); r = cur.fetchone()
+    cur.execute("SELECT rp_nick,tg_name FROM users WHERE chat_id=%s AND user_id=%s", (cid, uid)); r = cur.fetchone()
     nm = (r[0] if r and r[0] else None) or (r[1] if r and r[1] else None) or fallback or str(uid)
     return linkify(uid, nm)
 def now_msk(): return datetime.datetime.now(MSK)
@@ -619,9 +683,9 @@ def week_start_str():
     n = now_msk(); return (n - datetime.timedelta(days=n.weekday())).strftime("%Y-%m-%d")
 def month_start_str(): return now_msk().strftime("%Y-%m-01")
 def kv_get(k):
-    cur.execute("SELECT v FROM kv WHERE k=?", (k,)); r = cur.fetchone(); return r[0] if r else None
+    cur.execute("SELECT v FROM kv WHERE k=%s", (k,)); r = cur.fetchone(); return r[0] if r else None
 def kv_set(k, v):
-    cur.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (k, v)); conn.commit()
+    cur.execute("INSERT INTO kv(k,v) VALUES(%s,%s) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v", (k, v)); conn.commit()
 # Главная беседа сетки: тут засчитываются хештеги-посты; в остальных беседах сетки бот молчит и умеет только банить
 _main_cache = {"v": 0, "loaded": False}
 def main_chat():
@@ -664,7 +728,7 @@ async def ping_admins(chat_id, text, exclude=()):
 
 def rp_name(chat_id, user):
     """Имя для РП-действий: ник, если задан, иначе имя из Телеграма."""
-    cur.execute("SELECT rp_nick FROM users WHERE chat_id=? AND user_id=?", (chat_id, user.id)); r = cur.fetchone()
+    cur.execute("SELECT rp_nick FROM users WHERE chat_id=%s AND user_id=%s", (chat_id, user.id)); r = cur.fetchone()
     return linkify(user.id, (r[0] if r else "") or user.full_name)
 
 EMOJI_RE = re.compile("[\U00010000-\U0010FFFF\u2190-\u21FF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
@@ -686,9 +750,9 @@ async def tg_set_tag(chat_id, uid, tag):
     return await bot(_TAG_METHOD(chat_id=chat_id, user_id=uid, tag=tag or None))
 
 def awards_of(chat_id, uid):
-    cur.execute("SELECT name FROM awards WHERE chat_id=? AND user_id=? ORDER BY id", (chat_id, uid)); return [r[0] for r in cur.fetchall()]
+    cur.execute("SELECT name FROM awards WHERE chat_id=%s AND user_id=%s ORDER BY id", (chat_id, uid)); return [r[0] for r in cur.fetchall()]
 def tag_of(chat_id, uid):
-    cur.execute("SELECT tag FROM users WHERE chat_id=? AND user_id=?", (chat_id, uid)); r = cur.fetchone(); return (r[0] if r else "") or ""
+    cur.execute("SELECT tag FROM users WHERE chat_id=%s AND user_id=%s", (chat_id, uid)); r = cur.fetchone(); return (r[0] if r else "") or ""
 
 # ---------- Состояния ----------
 class SorolForm(StatesGroup): role=State(); age_gender=State(); post_size=State(); criteria=State()
@@ -937,7 +1001,7 @@ async def ak6(m, state): await _ak_next("", "7. Ваш хештег:", "\n<i>Н�
 async def ak7(m, state):
     d = await state.get_data(); tag = norm_tag(m.text)
     if not re.fullmatch(r"\w{2,40}", tag): return await m.answer("🪽 Хештег — 2–40 букв, цифр или «_», без пробелов и дефисов. Например: #Иван")
-    cur.execute("SELECT user_id FROM hashtags WHERE chat_id=? AND tag=?", (d["chat_id"], tag)); r = cur.fetchone()
+    cur.execute("SELECT user_id FROM hashtags WHERE chat_id=%s AND tag=%s", (d["chat_id"], tag)); r = cur.fetchone()
     if r and r[0] != m.from_user.id: return await m.answer("🪽 Этот хештег уже занят. Придумай другой.")
     await state.update_data(hashtag=tag); await state.set_state(AnketaForm.username)
     await m.answer("<b>8. Ваш юзернейм:</b>\n<i>Напиши @ник или «-», чтобы взять текущий из Телеграма.</i>")
@@ -974,9 +1038,9 @@ async def ak_finish(user, state):
     d = await state.get_data(); await state.clear()
     if not d.get("fio"): return await bot.send_message(user.id, "🪽 Анкета потерялась. Начни заново: +анкета в чате.")
     cid = d["chat_id"]; photos = d.get("photos", [])
-    cur.execute("INSERT INTO anketas(chat_id,user_id,fio,age,charac,role,bio,head,hashtag,username,photos,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (cid, user.id, d["fio"], d["age"], d["character"], d["role"], d["bio"], d["headcanons"], d["hashtag"], d["username"], json.dumps(photos), time.time())); conn.commit()
-    aid = cur.lastrowid; title = str(cid)
+    cur.execute("INSERT INTO anketas(chat_id,user_id,fio,age,charac,role,bio,head,hashtag,username,photos,created) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                (cid, user.id, d["fio"], d["age"], d["character"], d["role"], d["bio"], d["headcanons"], d["hashtag"], d["username"], json.dumps(photos), time.time()))
+    aid = cur.fetchone()[0]; conn.commit(); title = str(cid)
     try: title = (await bot.get_chat(cid)).title or title
     except Exception: pass
     a = dict(id=aid, user_id=user.id, tg_name=user.full_name, chat_title=title, fio=d["fio"], age=d["age"], charac=d["character"], role=d["role"], bio=d["bio"], head=d["headcanons"], hashtag=d["hashtag"], username=d["username"])
@@ -1033,14 +1097,14 @@ async def anketa_cb(c: types.CallbackQuery):
     """y — одобрить (статья в Telegraph), w — одобрить без статьи, n — отклонить."""
     if c.from_user.id != OWNER_ID: return await c.answer("Анкеты решает создатель.", show_alert=True)
     _, ans, aid = c.data.split("_"); aid = int(aid)
-    cur.execute("SELECT chat_id,user_id,fio,age,charac,role,bio,head,hashtag,username,photos,status FROM anketas WHERE id=?", (aid,)); r = cur.fetchone()
+    cur.execute("SELECT chat_id,user_id,fio,age,charac,role,bio,head,hashtag,username,photos,status FROM anketas WHERE id=%s", (aid,)); r = cur.fetchone()
     if not r: return await c.answer("Анкеты нет.", show_alert=True)
     cid, uid, fio, age, charac, role, bio, head, tag, uname, photos, status = r
     if status != "pending": return await c.answer("Уже решено.", show_alert=True)
     try: await c.message.edit_reply_markup(reply_markup=None)
     except Exception: pass
     if ans == "n":
-        cur.execute("UPDATE anketas SET status='rejected' WHERE id=?", (aid,)); conn.commit()
+        cur.execute("UPDATE anketas SET status='rejected' WHERE id=%s", (aid,)); conn.commit()
         await c.message.answer(f"❌ Анкета #{aid} отклонена.")
         try: await bot.send_message(uid, "❌ Создатель отклонил твою анкету. Можно исправить и подать заново: +анкета")
         except Exception: pass
@@ -1053,10 +1117,10 @@ async def anketa_cb(c: types.CallbackQuery):
         except Exception as e:
             kb = InlineKeyboardBuilder(); kb.button(text="🔁 Повторить", callback_data=f"ak_y_{aid}"); kb.button(text="✅ Одобрить без статьи", callback_data=f"ak_w_{aid}"); kb.button(text="❌ Отклонить", callback_data=f"ak_n_{aid}"); kb.adjust(1)
             return await c.message.answer(f"🪽 Telegraph не принял анкету #{aid}: {esc(str(e)[:300])}", reply_markup=kb.as_markup())
-    cur.execute("UPDATE anketas SET status='approved',url=? WHERE id=?", (url, aid))
-    cur.execute("UPDATE users SET anketa_done=1,rp_nick=COALESCE(NULLIF(rp_nick,''),?) WHERE chat_id=? AND user_id=?", (clip(fio, 60), cid, uid))   # анкета засчитана автоматически
-    cur.execute("SELECT user_id FROM hashtags WHERE chat_id=? AND tag=?", (cid, tag)); o = cur.fetchone(); taken = bool(o and o[0] != uid)
-    if not taken: cur.execute("INSERT OR REPLACE INTO hashtags(chat_id,tag,user_id,anketa_id) VALUES(?,?,?,?)", (cid, tag, uid, aid))
+    cur.execute("UPDATE anketas SET status='approved',url=%s WHERE id=%s", (url, aid))
+    cur.execute("UPDATE users SET anketa_done=1,rp_nick=COALESCE(NULLIF(rp_nick,''),%s) WHERE chat_id=%s AND user_id=%s", (clip(fio, 60), cid, uid))   # анкета засчитана автоматически
+    cur.execute("SELECT user_id FROM hashtags WHERE chat_id=%s AND tag=%s", (cid, tag)); o = cur.fetchone(); taken = bool(o and o[0] != uid)
+    if not taken: cur.execute("INSERT INTO hashtags(chat_id,tag,user_id,anketa_id) VALUES(%s,%s,%s,%s) ON CONFLICT (chat_id,tag) DO UPDATE SET user_id=EXCLUDED.user_id, anketa_id=EXCLUDED.anketa_id", (cid, tag, uid, aid))
     conn.commit()
     note = (f"\n⚠️ {failed} фото не загрузилось в Telegraph (они у тебя выше в этом чате)." if failed else "") + ("\n⚠️ Хештег уже занят другим игроком — не привязан." if taken else "")
     await c.message.answer(f"✅ Анкета #{aid} одобрена и засчитана игроку. " + (f"Статья: {url}" if url else "Без статьи.") + note)
@@ -1068,12 +1132,12 @@ async def anketa_cb(c: types.CallbackQuery):
 async def addj(m: types.Message, cmd: CommandObject):
     if m.from_user.id != OWNER_ID: return
     if not cmd.args: return await m.reply("Текст?")
-    cur.execute("INSERT INTO jokes(text) VALUES(?)", (cmd.args,)); conn.commit(); await m.reply("🦇 Запомнил.")
+    cur.execute("INSERT INTO jokes(text) VALUES(%s)", (cmd.args,)); conn.commit(); await m.reply("🦇 Запомнил.")
 @dp.message(Command("addquote"))
 async def addq(m: types.Message, cmd: CommandObject):
     if m.from_user.id != OWNER_ID: return
     if not cmd.args: return await m.reply("Текст?")
-    cur.execute("INSERT INTO quotes_lib(text) VALUES(?)", (cmd.args,)); conn.commit(); await m.reply("🦇 Запомнил.")
+    cur.execute("INSERT INTO quotes_lib(text) VALUES(%s)", (cmd.args,)); conn.commit(); await m.reply("🦇 Запомнил.")
 
 # Кнопки-ссылки в ЛС
 async def link_button(m, text, btn, payload, reply):
@@ -1094,21 +1158,21 @@ async def question_link(m: types.Message): await link_button(m, "", "🦇 Воп
 MAX_SOROLS = 5
 def _pair(a, b): return (a, b) if a < b else (b, a)
 def sorols_of(cid, uid):
-    cur.execute("SELECT CASE WHEN user_a=? THEN user_b ELSE user_a END FROM rp_sorols WHERE chat_id=? AND (user_a=? OR user_b=?)", (uid, cid, uid, uid))
+    cur.execute("SELECT CASE WHEN user_a=%s THEN user_b ELSE user_a END FROM rp_sorols WHERE chat_id=%s AND (user_a=%s OR user_b=%s)", (uid, cid, uid, uid))
     return [r[0] for r in cur.fetchall()]
 def are_sorols(cid, a, b):
-    a, b = _pair(a, b); cur.execute("SELECT 1 FROM rp_sorols WHERE chat_id=? AND user_a=? AND user_b=?", (cid, a, b)); return cur.fetchone() is not None
+    a, b = _pair(a, b); cur.execute("SELECT 1 FROM rp_sorols WHERE chat_id=%s AND user_a=%s AND user_b=%s", (cid, a, b)); return cur.fetchone() is not None
 def add_sorol(cid, a, b):
-    a, b = _pair(a, b); cur.execute("INSERT OR IGNORE INTO rp_sorols(chat_id,user_a,user_b,created) VALUES(?,?,?,?)", (cid, a, b, time.time())); conn.commit()
+    a, b = _pair(a, b); cur.execute("INSERT INTO rp_sorols(chat_id,user_a,user_b,created) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING", (cid, a, b, time.time())); conn.commit()
 def del_sorol(cid, a, b):
-    a, b = _pair(a, b); cur.execute("DELETE FROM rp_sorols WHERE chat_id=? AND user_a=? AND user_b=?", (cid, a, b)); conn.commit()
+    a, b = _pair(a, b); cur.execute("DELETE FROM rp_sorols WHERE chat_id=%s AND user_a=%s AND user_b=%s", (cid, a, b)); conn.commit()
 def spouse_of(cid, uid):
-    cur.execute("SELECT CASE WHEN user_a=? THEN user_b ELSE user_a END FROM rp_marriages WHERE chat_id=? AND (user_a=? OR user_b=?)", (uid, cid, uid, uid))
+    cur.execute("SELECT CASE WHEN user_a=%s THEN user_b ELSE user_a END FROM rp_marriages WHERE chat_id=%s AND (user_a=%s OR user_b=%s)", (uid, cid, uid, uid))
     r = cur.fetchone(); return r[0] if r else None
 def add_marriage(cid, a, b):
-    a, b = _pair(a, b); cur.execute("INSERT OR IGNORE INTO rp_marriages(chat_id,user_a,user_b,created) VALUES(?,?,?,?)", (cid, a, b, time.time())); conn.commit()
+    a, b = _pair(a, b); cur.execute("INSERT INTO rp_marriages(chat_id,user_a,user_b,created) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING", (cid, a, b, time.time())); conn.commit()
 def del_marriage(cid, uid):
-    cur.execute("DELETE FROM rp_marriages WHERE chat_id=? AND (user_a=? OR user_b=?)", (cid, uid, uid)); conn.commit()
+    cur.execute("DELETE FROM rp_marriages WHERE chat_id=%s AND (user_a=%s OR user_b=%s)", (cid, uid, uid)); conn.commit()
 def rel_line(cid, uid):
     sp = spouse_of(cid, uid); ss = sorols_of(cid, uid)
     return f"Брак: {name_of(cid,sp) if sp else '—'}\nСоролы: {', '.join(name_of(cid,x) for x in ss) or '—'}"
@@ -1232,13 +1296,13 @@ async def list_sorols(m: types.Message, cmd: CommandObject = None):
             if uid == 0: return await m.reply(UNKNOWN_AT)
             ss = sorols_of(m.chat.id, uid)
             return await m.reply(f"💞 Соролы {name_of(m.chat.id,uid)}: " + (", ".join(name_of(m.chat.id, x) for x in ss) or "нет."))
-    cur.execute("SELECT user_a,user_b FROM rp_sorols WHERE chat_id=?", (m.chat.id,)); rows = cur.fetchall()
+    cur.execute("SELECT user_a,user_b FROM rp_sorols WHERE chat_id=%s", (m.chat.id,)); rows = cur.fetchall()
     if not rows: return await m.reply("Соролов нет. Пусто, как в моей душе.")
     await reply_lines(m, "💞 <b>Соролы:</b>", [f"{name_of(m.chat.id,a)} + {name_of(m.chat.id,b)}" for a, b in rows])
 @dp.message(Command("marriages", "браки"))
 async def list_marriages(m: types.Message):
     if m.chat.type == "private": return
-    cur.execute("SELECT user_a,user_b FROM rp_marriages WHERE chat_id=?", (m.chat.id,)); rows = cur.fetchall()
+    cur.execute("SELECT user_a,user_b FROM rp_marriages WHERE chat_id=%s", (m.chat.id,)); rows = cur.fetchall()
     if not rows: return await m.reply("Браков нет. Любовь умерла. Или не рождалась.")
     await reply_lines(m, "💍 <b>Браки:</b>", [f"{name_of(m.chat.id,a)} + {name_of(m.chat.id,b)}" for a, b in rows])
 
@@ -1262,7 +1326,7 @@ async def adopt(m: types.Message, cmd: CommandObject = None):
     p = m.from_user
     if p.id == uid: return await m.reply("Нет.")
     ensure_user(m.chat.id, p)
-    cur.execute("INSERT OR IGNORE INTO family(chat_id,parent,child) VALUES(?,?,?)", (m.chat.id, p.id, uid)); conn.commit()
+    cur.execute("INSERT INTO family(chat_id,parent,child) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING", (m.chat.id, p.id, uid)); conn.commit()
     await m.reply(f"🪽 {mention(p.id,p.full_name)} теперь родитель {mention(uid,name)}. Поздравляю. Наверное.")
 @dp.message(Command("disown", "отказаться"))
 async def disown(m: types.Message, cmd: CommandObject = None):
@@ -1270,12 +1334,12 @@ async def disown(m: types.Message, cmd: CommandObject = None):
     uid, _, _ = pick_target(m, (cmd.args if cmd else "") or "", True)
     if uid == 0: return await m.reply(UNKNOWN_AT)
     if uid is None: return
-    cur.execute("DELETE FROM family WHERE chat_id=? AND parent=? AND child=?", (m.chat.id, m.from_user.id, uid)); conn.commit()
+    cur.execute("DELETE FROM family WHERE chat_id=%s AND parent=%s AND child=%s", (m.chat.id, m.from_user.id, uid)); conn.commit()
     await m.reply("🪽 Связь разорвана.")
 @dp.message(Command("children", "дети"))
 async def children(m: types.Message):
     if m.chat.type == "private": return
-    cur.execute("SELECT child FROM family WHERE chat_id=? AND parent=?", (m.chat.id, m.from_user.id)); rows = cur.fetchall()
+    cur.execute("SELECT child FROM family WHERE chat_id=%s AND parent=%s", (m.chat.id, m.from_user.id)); rows = cur.fetchall()
     if not rows: return await m.reply("Детей нет. Свобода.")
     await m.reply("🪽 <b>Твои дети:</b>\n" + "\n".join(name_of(m.chat.id, r[0]) for r in rows))
 
@@ -1286,21 +1350,20 @@ def bar(v, mx, n=10):
     if v > 0: k = max(1, k)
     return "▰" * k + "▱" * (n - k)
 def plain_name(cid, uid):
-    cur.execute("SELECT rp_nick,tg_name FROM users WHERE chat_id=? AND user_id=?", (cid, uid)); r = cur.fetchone()
+    cur.execute("SELECT rp_nick,tg_name FROM users WHERE chat_id=%s AND user_id=%s", (cid, uid)); r = cur.fetchone()
     return rich(r[0]) if r and r[0] else esc(r[1] if r else uid)
-cur.execute("CREATE TABLE IF NOT EXISTS banners (user_id INTEGER PRIMARY KEY, file_id TEXT)"); conn.commit()
 def get_banner(uid):
-    cur.execute("SELECT file_id FROM banners WHERE user_id=?", (uid,)); r = cur.fetchone(); return r[0] if r else ""
+    cur.execute("SELECT file_id FROM banners WHERE user_id=%s", (uid,)); r = cur.fetchone(); return r[0] if r else ""
 @dp.message(Command("banner", "баннер"))
 async def cmd_banner(m: types.Message, cmd: CommandObject = None):
     """баннер — ответом на фото (или фото с подписью «баннер»): картинка в твоём профиле. «баннер убрать» — снять."""
     if m.chat.type == "private": return
     a = ((cmd.args if cmd else "") or "").strip().lower()
     if a in ("убрать", "удалить", "снять", "сброс"):
-        cur.execute("DELETE FROM banners WHERE user_id=?", (m.from_user.id,)); conn.commit(); return await m.reply("🦇 Баннер снят.")
+        cur.execute("DELETE FROM banners WHERE user_id=%s", (m.from_user.id,)); conn.commit(); return await m.reply("🦇 Баннер снят.")
     ph = (m.reply_to_message.photo if m.reply_to_message else None) or m.photo
     if not ph: return await m.reply("🖼 Ответь командой «баннер» на фото, и оно станет баннером твоего профиля. «баннер убрать» — снять.")
-    cur.execute("INSERT OR REPLACE INTO banners(user_id,file_id) VALUES(?,?)", (m.from_user.id, ph[-1].file_id)); conn.commit()
+    cur.execute("INSERT INTO banners(user_id,file_id) VALUES(%s,%s) ON CONFLICT (user_id) DO UPDATE SET file_id=EXCLUDED.file_id", (m.from_user.id, ph[-1].file_id)); conn.commit()
     await m.reply("🖼 Баннер установлен. Смотри в «профиль».")
 @dp.message(F.photo, F.caption.lower().startswith(("баннер", "/баннер", "/banner")), F.chat.type.in_({"group", "supergroup"}))
 async def banner_caption(m: types.Message): await cmd_banner(m, None)
@@ -1322,7 +1385,7 @@ async def profile(m: types.Message, cmd: CommandObject = None):
     u = get_user(cid, tid)
     if not u: return await m.reply(UNKNOWN_AT)
     now = time.time(); mc = msg_counts(cid, tid); tg = tag_of(cid, tid)
-    cur.execute("SELECT credit_score,bankrupt_until,job,joined FROM users WHERE chat_id=? AND user_id=?", (cid, tid)); cs, bk, job, joined = cur.fetchone()
+    cur.execute("SELECT credit_score,bankrupt_until,job,joined FROM users WHERE chat_id=%s AND user_id=%s", (cid, tid)); cs, bk, job, joined = cur.fetchone()
     loan = active_loan(cid, tid); aw = awards_of(cid, tid)
     # --- шапка ---
     flags = ("  ·  🆕 <b>нью</b>" if joined and now - joined < NEW_DAYS * DAY else "")
@@ -1424,7 +1487,7 @@ async def tag_cmd(m: types.Message, cmd: CommandObject):
 @dp.message(Command("admins", "админы", "модеры"))
 async def admins_list(m: types.Message):
     if m.chat.type == "private": return
-    cur.execute("SELECT user_id,level FROM admins WHERE chat_id=?", (m.chat.id,)); rows = cur.fetchall()
+    cur.execute("SELECT user_id,level FROM admins WHERE chat_id=%s", (m.chat.id,)); rows = cur.fetchall()
     if not rows: return await m.reply("Модеров нет. Всё держится на мне. Как всегда.")
     lv = {1: "Мл. админ", 2: "Ст. админ", 3: "Владелец"}
     await m.reply("🦇 <b>Модерация:</b>\n" + "\n".join(f"{name_of(m.chat.id,u)} — {lv.get(l,'?')}" for u, l in rows))
@@ -1437,14 +1500,14 @@ async def promote(m: types.Message, cmd: CommandObject):
     try: level = int((rest or "1").split()[0])
     except ValueError: level = 1
     if level not in (1, 2, 3): return await m.reply("1/2/3.")
-    cur.execute("INSERT OR REPLACE INTO admins(chat_id,user_id,level) VALUES(?,?,?)", (m.chat.id, uid, level)); conn.commit()
+    cur.execute("INSERT INTO admins(chat_id,user_id,level) VALUES(%s,%s,%s) ON CONFLICT (chat_id,user_id) DO UPDATE SET level=EXCLUDED.level", (m.chat.id, uid, level)); conn.commit()
     await m.reply(f"🪽 {mention(uid,name)} повышен до уровня {level}. Теперь может пользоваться командами модерации.")
 @dp.message(Command("demote", "понизить", "снять_админа"))
 async def demote(m: types.Message, cmd: CommandObject = None):
     if m.chat.type == "private" or not await is_creator(m.chat.id, m.from_user.id): return await m.reply("Только владелец.")
     r = await resolve(m, (cmd.args if cmd else "") or "")
     if not r: return
-    cur.execute("DELETE FROM admins WHERE chat_id=? AND user_id=?", (m.chat.id, r[0])); conn.commit()
+    cur.execute("DELETE FROM admins WHERE chat_id=%s AND user_id=%s", (m.chat.id, r[0])); conn.commit()
     await m.reply(f"🪽 {mention(r[0],r[1])} лишён полномочий бота.")
 
 # ---------- Наказания ----------
@@ -1470,9 +1533,9 @@ def fmt_dur(sec):
 def fmt_ts(ts): return datetime.datetime.fromtimestamp(ts, MSK).strftime("%d.%m %H:%M")
 def add_pun(chat_id, uid, kind, reason, by, duration, active=1):
     now = time.time(); until = now + duration if duration else 0
-    cur.execute("INSERT INTO punishments(chat_id,user_id,kind,reason,issued_by,issued_at,until,active) VALUES(?,?,?,?,?,?,?,?)", (chat_id, uid, kind, reason, by, now, until, active)); conn.commit(); return until
+    cur.execute("INSERT INTO punishments(chat_id,user_id,kind,reason,issued_by,issued_at,until,active) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)", (chat_id, uid, kind, reason, by, now, until, active)); conn.commit(); return until
 def count_warns(chat_id, uid):
-    cur.execute("SELECT COUNT(*) FROM punishments WHERE chat_id=? AND user_id=? AND kind='warn' AND active=1 AND (until=0 OR until>?)", (chat_id, uid, time.time()))
+    cur.execute("SELECT COUNT(*) FROM punishments WHERE chat_id=%s AND user_id=%s AND kind='warn' AND active=1 AND (until=0 OR until>%s)", (chat_id, uid, time.time()))
     return cur.fetchone()[0]
 def _limit(sec):
     if sec is None: return None
@@ -1512,7 +1575,7 @@ async def cmd_unmute(m: types.Message, cmd: CommandObject):
     uid, name, _ = r
     try: await bot.restrict_chat_member(m.chat.id, uid, permissions=types.ChatPermissions(can_send_messages=True, can_send_audios=True, can_send_documents=True, can_send_photos=True, can_send_videos=True, can_send_voice_notes=True, can_send_polls=True, can_send_other_messages=True, can_add_web_page_previews=True, can_invite_users=True))
     except Exception as e: return await m.reply(f"🪽 {esc(e)}{NO_RIGHTS}")
-    cur.execute("UPDATE punishments SET active=0 WHERE chat_id=? AND user_id=? AND kind='mute'", (m.chat.id, uid)); conn.commit()
+    cur.execute("UPDATE punishments SET active=0 WHERE chat_id=%s AND user_id=%s AND kind='mute'", (m.chat.id, uid)); conn.commit()
     await m.reply(f"🐰 {mention(uid,name)} снова может говорить. Говори тише.")
 @dp.message(Command("ban", "бан"))
 async def cmd_ban(m: types.Message, cmd: CommandObject):
@@ -1532,7 +1595,7 @@ async def cmd_unban(m: types.Message, cmd: CommandObject):
     uid, name, _ = r
     try: await bot.unban_chat_member(m.chat.id, uid, only_if_banned=True)
     except Exception as e: return await m.reply(f"🪽 {esc(e)}{NO_RIGHTS}")
-    cur.execute("UPDATE punishments SET active=0 WHERE chat_id=? AND user_id=? AND kind='ban'", (m.chat.id, uid)); conn.commit()
+    cur.execute("UPDATE punishments SET active=0 WHERE chat_id=%s AND user_id=%s AND kind='ban'", (m.chat.id, uid)); conn.commit()
     await m.reply(f"🐰 {mention(uid,name)} прощён. Не подведи.")
 @dp.message(Command("kick", "кик"))
 async def cmd_kick(m: types.Message, cmd: CommandObject):
@@ -1566,7 +1629,7 @@ async def cmd_unwarn(m: types.Message, cmd: CommandObject):
     r = await target_guard(m, cmd.args)
     if not r: return
     uid, name, _ = r
-    cur.execute("UPDATE punishments SET active=0 WHERE id=(SELECT id FROM punishments WHERE chat_id=? AND user_id=? AND kind='warn' AND active=1 AND (until=0 OR until>?) ORDER BY id DESC LIMIT 1)", (m.chat.id, uid, time.time())); conn.commit()
+    cur.execute("UPDATE punishments SET active=0 WHERE id=(SELECT id FROM punishments WHERE chat_id=%s AND user_id=%s AND kind='warn' AND active=1 AND (until=0 OR until>%s) ORDER BY id DESC LIMIT 1)", (m.chat.id, uid, time.time())); conn.commit()
     await m.reply(f"🐰 Один варн снят с {mention(uid,name)}. Осталось: {count_warns(m.chat.id,uid)}")
 @dp.message(Command("history", "история"))
 async def cmd_history(m: types.Message, cmd: CommandObject):
@@ -1574,7 +1637,7 @@ async def cmd_history(m: types.Message, cmd: CommandObject):
     r = await target_guard(m, cmd.args)
     if not r: return
     uid, name, _ = r
-    cur.execute("SELECT kind,reason,issued_at,until,active FROM punishments WHERE chat_id=? AND user_id=? ORDER BY id DESC LIMIT 10", (m.chat.id, uid)); rows = cur.fetchall()
+    cur.execute("SELECT kind,reason,issued_at,until,active FROM punishments WHERE chat_id=%s AND user_id=%s ORDER BY id DESC LIMIT 10", (m.chat.id, uid)); rows = cur.fetchall()
     if not rows: return await m.reply(f"🦇 У {mention(uid,name)} чисто.")
     kinds = {"warn": "Варн", "mute": "Мут", "ban": "Бан", "kick": "Кик"}; now = time.time(); lines = []
     for kind, reason, issued, until, active in rows:
@@ -1587,7 +1650,7 @@ async def cmd_history(m: types.Message, cmd: CommandObject):
 @dp.message(Command("punished", "наказания"))
 async def cmd_punished(m: types.Message):
     if not await mod_guard(m): return
-    cur.execute("SELECT user_id,kind,reason,until FROM punishments WHERE chat_id=? AND kind IN('mute','ban') AND active=1 AND (until=0 OR until>?) ORDER BY id DESC LIMIT 30", (m.chat.id, time.time())); rows = cur.fetchall()
+    cur.execute("SELECT user_id,kind,reason,until FROM punishments WHERE chat_id=%s AND kind IN('mute','ban') AND active=1 AND (until=0 OR until>%s) ORDER BY id DESC LIMIT 30", (m.chat.id, time.time())); rows = cur.fetchall()
     if not rows: return await m.reply("🦇 Сейчас никто не наказан.")
     lines = [f"{'🔇' if k=='mute' else '⛔'} {name_of(m.chat.id,u)}" + (", бессрочно" if not until else f", до {fmt_ts(until)}") + (f" — {esc(r)}" if r else "") for u, k, r, until in rows]
     await m.reply("\n".join(lines))
@@ -1605,7 +1668,7 @@ async def cmd_rest(m: types.Message, cmd: CommandObject):
     u = get_user(m.chat.id, uid); now = time.time()
     if not u: return await m.reply(UNKNOWN_AT)
     if u[5] and now - u[5] < REST_COOLDOWN_DAYS*DAY: return await m.reply("Рест недавно был.")
-    cur.execute("UPDATE users SET rest_until=?,last_rest_taken=? WHERE chat_id=? AND user_id=?", (now + days*DAY, now, m.chat.id, uid)); conn.commit()
+    cur.execute("UPDATE users SET rest_until=%s,last_rest_taken=%s WHERE chat_id=%s AND user_id=%s", (now + days*DAY, now, m.chat.id, uid)); conn.commit()
     await m.reply(f"🛌 {mention(uid,u[0],u[1])} свалил в закат на {days_word(days)}.")
 @dp.message(Command("unrest", "унрест"))
 async def cmd_unrest(m: types.Message, cmd: CommandObject = None):
@@ -1622,14 +1685,14 @@ async def cmd_anketa(m: types.Message, cmd: CommandObject = None):
         args0 = ((cmd.args if cmd else "") or "").strip().lower()
         if args0 in ("я", "мне", "сдана", "сдал", "сдала", "принята", "ок"):          # админ отмечает свою анкету
             ensure_user(cid, m.from_user)
-            cur.execute("UPDATE users SET anketa_done=1 WHERE chat_id=? AND user_id=?", (cid, m.from_user.id)); conn.commit()
+            cur.execute("UPDATE users SET anketa_done=1 WHERE chat_id=%s AND user_id=%s", (cid, m.from_user.id)); conn.commit()
             return await m.reply(f"🪽 Анкета {mention(m.from_user.id, m.from_user.full_name)} принята.")
         uid, name, nick_text = pick_target(m, (cmd.args if cmd else "") or "", True)
         if uid == 0: return await m.reply(UNKNOWN_AT)
         if uid:
             if uid == m.from_user.id: ensure_user(cid, m.from_user)
             nick = clip(nick_text, 60) or None
-            cur.execute("UPDATE users SET anketa_done=1,rp_nick=COALESCE(?,rp_nick) WHERE chat_id=? AND user_id=?", (nick, cid, uid)); conn.commit()
+            cur.execute("UPDATE users SET anketa_done=1,rp_nick=COALESCE(%s,rp_nick) WHERE chat_id=%s AND user_id=%s", (nick, cid, uid)); conn.commit()
             return await m.reply(f"🪽 Анкета {mention(uid,name,nick)} принята.")
     ensure_user(cid, m.from_user)
     await link_button(m, "", "📝 Заполнить анкету", f"anketa_{cid}", "Анкета по шаблону — в личке бота. Жми.")
@@ -1638,7 +1701,7 @@ async def cmd_anketas(m: types.Message, cmd: CommandObject = None):
     """список анкет — кто сдал, кто нет (админам)."""
     if m.chat.type == "private" or not await is_admin(m.chat.id, m.from_user.id): return
     cid = m.chat.id; admins = await admin_ids(cid) or set()
-    cur.execute("SELECT user_id,tg_name,rp_nick,anketa_done,anketa_deadline FROM users WHERE chat_id=? AND left_chat=0 ORDER BY tg_name", (cid,))
+    cur.execute("SELECT user_id,tg_name,rp_nick,anketa_done,anketa_deadline FROM users WHERE chat_id=%s AND left_chat=0 ORDER BY tg_name", (cid,))
     done, wait = [], []; now = time.time()
     for uid, name, nick, d, dl in cur.fetchall():
         if uid in admins: continue
@@ -1667,7 +1730,7 @@ async def cmd_deferral(m: types.Message, cmd: CommandObject = None):
     ensure_user(cid, u); row = get_user(cid, u.id)
     if row[3]: return await m.reply("🦇 Анкета уже принята. Отсрочка тебе не нужна.")
     if await is_admin(cid, u.id): return await m.reply("🦇 Ты модер. Тебя анкета не кикает.")
-    cur.execute("SELECT status FROM deferrals WHERE chat_id=? AND user_id=?", (cid, u.id))
+    cur.execute("SELECT status FROM deferrals WHERE chat_id=%s AND user_id=%s", (cid, u.id))
     st = [r[0] for r in cur.fetchall()]
     if "pending" in st: return await m.reply("🪽 Заявка уже висит. Модеры в курсе. Жди.")
     if "approved" in st: return await m.reply("🪽 Отсрочку ты уже брал. Второй не будет.")
@@ -1679,8 +1742,8 @@ async def cmd_deferral(m: types.Message, cmd: CommandObject = None):
         days = int(dm.group(1)); reason = dm.group(2)
         if not 1 <= days <= MAX_DEFER_DAYS: return await m.reply(f"🪽 Отсрочка от 1 до {MAX_DEFER_DAYS} дней.")
     reason = clip(reason, 200)
-    cur.execute("INSERT INTO deferrals(chat_id,user_id,reason,requested,days) VALUES(?,?,?,?,?)", (cid, u.id, reason, time.time(), days)); conn.commit()
-    did = cur.lastrowid
+    cur.execute("INSERT INTO deferrals(chat_id,user_id,reason,requested,days) VALUES(%s,%s,%s,%s,%s) RETURNING id", (cid, u.id, reason, time.time(), days))
+    did = cur.fetchone()[0]; conn.commit()
     mods = await admin_ids(cid) or set(); mods.discard(bot.id)
     hidden = "".join(f'<a href="tg://user?id={i}">\u200b</a>' for i in sorted(mods)[:30])
     left = max(0, (row[2] - time.time()) // DAY)
@@ -1693,7 +1756,7 @@ async def cmd_deferral(m: types.Message, cmd: CommandObject = None):
 @dp.callback_query(F.data.regexp(r"^df_[yn]_\d+$"))
 async def deferral_cb(c: types.CallbackQuery):
     _, ans, did = c.data.split("_"); did = int(did)
-    cur.execute("SELECT chat_id,user_id,status,days FROM deferrals WHERE id=?", (did,)); r = cur.fetchone()
+    cur.execute("SELECT chat_id,user_id,status,days FROM deferrals WHERE id=%s", (did,)); r = cur.fetchone()
     if not r or r[0] != c.message.chat.id: return await c.answer("Заявки нет.", show_alert=True)
     cid, uid, status, days = r
     if not await is_admin(cid, c.from_user.id): return await c.answer("Решают только модеры.", show_alert=True)
@@ -1703,25 +1766,25 @@ async def deferral_cb(c: types.CallbackQuery):
     if ans == "y":
         u = get_user(cid, uid)
         if not u or u[3]:
-            cur.execute("UPDATE deferrals SET status='closed' WHERE id=?", (did,)); conn.commit()
+            cur.execute("UPDATE deferrals SET status='closed' WHERE id=%s", (did,)); conn.commit()
             await c.message.edit_text("🪽 Заявка неактуальна: анкета уже принята или игрок ушёл."); return await c.answer()
         new_deadline = max(u[2], time.time()) + days*DAY
-        cur.execute("UPDATE users SET anketa_deadline=?,last_ping=0 WHERE chat_id=? AND user_id=?", (new_deadline, cid, uid))
-        cur.execute("UPDATE deferrals SET status='approved',decided_by=? WHERE id=?", (c.from_user.id, did)); conn.commit()
+        cur.execute("UPDATE users SET anketa_deadline=%s,last_ping=0 WHERE chat_id=%s AND user_id=%s", (new_deadline, cid, uid))
+        cur.execute("UPDATE deferrals SET status='approved',decided_by=%s WHERE id=%s", (c.from_user.id, did)); conn.commit()
         await c.message.edit_text(f"🐰 {name_of(cid, uid)} получает отсрочку анкеты на {days_word(days)} (до {fmt_ts(new_deadline)}). Выдал: {who}.")
     else:
-        cur.execute("UPDATE deferrals SET status='rejected',decided_by=? WHERE id=?", (c.from_user.id, did)); conn.commit()
+        cur.execute("UPDATE deferrals SET status='rejected',decided_by=%s WHERE id=%s", (c.from_user.id, did)); conn.commit()
         await c.message.edit_text(f"🪽 {name_of(cid, uid)}, в отсрочке отказано. Решил: {who}. Сдавай анкету.")
     await c.answer()
 
 # ---------- Статы / топ / список (по сообщениям) ----------
 def msg_counts(cid, uid):
     """(сегодня, неделя, месяц, всего)."""
-    cur.execute("SELECT COALESCE(SUM(CASE WHEN day=? THEN cnt END),0),COALESCE(SUM(CASE WHEN day>=? THEN cnt END),0),COALESCE(SUM(CASE WHEN day>=? THEN cnt END),0),COALESCE(SUM(cnt),0) FROM msg_stats WHERE chat_id=? AND user_id=?",
+    cur.execute("SELECT COALESCE(SUM(CASE WHEN day=%s THEN cnt END),0),COALESCE(SUM(CASE WHEN day>=%s THEN cnt END),0),COALESCE(SUM(CASE WHEN day>=%s THEN cnt END),0),COALESCE(SUM(cnt),0) FROM msg_stats WHERE chat_id=%s AND user_id=%s",
                 (today_str(), week_start_str(), month_start_str(), cid, uid))
     return cur.fetchone()
 def week_msgs_map(cid):
-    cur.execute("SELECT user_id,SUM(cnt) FROM msg_stats WHERE chat_id=? AND day>=? GROUP BY user_id", (cid, week_start_str())); return dict(cur.fetchall())
+    cur.execute("SELECT user_id,SUM(cnt) FROM msg_stats WHERE chat_id=%s AND day>=%s GROUP BY user_id", (cid, week_start_str())); return dict(cur.fetchall())
 def _period(arg):
     a = (arg or "").strip().lower()
     if a.startswith("н"): return "week"
@@ -1769,12 +1832,12 @@ async def cmd_top(m: types.Message, cmd: CommandObject = None):
     hint = "\n\n<i>топ дня · недели · месяца · вся · постов · игр</i>"
     if arg.startswith(("игр", "мафи", "game")): return await cmd_gametop(m)
     if arg.startswith("пост"):
-        cur.execute("SELECT user_id,post_count,rest_until,tag FROM users WHERE chat_id=? AND left_chat=0 AND post_count>0 ORDER BY post_count DESC", (cid,)); allr = cur.fetchall()
+        cur.execute("SELECT user_id,post_count,rest_until,tag FROM users WHERE chat_id=%s AND left_chat=0 AND post_count>0 ORDER BY post_count DESC", (cid,)); allr = cur.fetchall()
         if not allr: return await m.reply("Постов пока нет." + hint)
         return await m.reply(top_block(cid, "ТОП ПО ПОСТАМ", [(u, p, _extra(tg, r, now)) for u, p, r, tg in allr[:10]], "пост.", f"неделя · норма {POST_NORM}", _my_place(allr, me)) + hint)
     per = _period(arg)
-    cond, par = {"day": ("AND s.day=?", [today_str()]), "week": ("AND s.day>=?", [week_start_str()]), "month": ("AND s.day>=?", [month_start_str()]), "all": ("", [])}[per]
-    cur.execute(f"SELECT s.user_id,SUM(s.cnt) AS c,u.rest_until,u.tag FROM msg_stats s JOIN users u ON u.chat_id=s.chat_id AND u.user_id=s.user_id WHERE s.chat_id=? AND u.left_chat=0 {cond} GROUP BY s.user_id ORDER BY c DESC", [cid] + par)
+    cond, par = {"day": ("AND s.day=%s", [today_str()]), "week": ("AND s.day>=%s", [week_start_str()]), "month": ("AND s.day>=%s", [month_start_str()]), "all": ("", [])}[per]
+    cur.execute(f"SELECT s.user_id,SUM(s.cnt) AS c,u.rest_until,u.tag FROM msg_stats s JOIN users u ON u.chat_id=s.chat_id AND u.user_id=s.user_id WHERE s.chat_id=%s AND u.left_chat=0 {cond} GROUP BY s.user_id, u.rest_until, u.tag ORDER BY c DESC", [cid] + par)
     allr = cur.fetchall()
     if not allr: return await m.reply("Пусто. Все молчат. Красота.")
     await m.reply(top_block(cid, "ТОП ПО СООБЩЕНИЯМ", [(u, c, _extra(tg, r, now)) for u, c, r, tg in allr[:10]], "сообщ.", PERIOD_TITLE[per], _my_place(allr, me)) + hint)
@@ -1789,12 +1852,12 @@ async def cmd_gametop(m: types.Message, cmd: CommandObject = None):
     """Игровой топ беседы: сейчас — мафия (по победам, затем по проценту побед)."""
     if m.chat.type == "private": return
     cid = m.chat.id; me = m.from_user.id
-    cur.execute("SELECT s.user_id,s.games,s.wins FROM mafia_stats s JOIN users u ON u.user_id=s.user_id AND u.chat_id=? AND u.left_chat=0 WHERE s.games>0 ORDER BY s.wins DESC, (1.0*s.wins/s.games) DESC, s.games ASC", (cid,))
+    cur.execute("SELECT s.user_id,s.games,s.wins FROM mafia_stats s JOIN users u ON u.user_id=s.user_id AND u.chat_id=%s AND u.left_chat=0 WHERE s.games>0 ORDER BY s.wins DESC, (1.0*s.wins/s.games) DESC, s.games ASC", (cid,))
     allr = cur.fetchall()
-    cur.execute("SELECT s.user_id,s.games,s.wins FROM bunker_stats s JOIN users u ON u.user_id=s.user_id AND u.chat_id=? AND u.left_chat=0 WHERE s.games>0 ORDER BY s.wins DESC, s.games ASC LIMIT 5", (cid,)); bun = cur.fetchall()
+    cur.execute("SELECT s.user_id,s.games,s.wins FROM bunker_stats s JOIN users u ON u.user_id=s.user_id AND u.chat_id=%s AND u.left_chat=0 WHERE s.games>0 ORDER BY s.wins DESC, s.games ASC LIMIT 5", (cid,)); bun = cur.fetchall()
     mini = []
     for title, key in (("🐊 Крокодил", "croc"), ("🔤 Виселица", "hang"), ("❓ Викторина", "quiz")):
-        cur.execute("SELECT s.user_id,s.games,s.wins FROM game_stats s JOIN users u ON u.user_id=s.user_id AND u.chat_id=? AND u.left_chat=0 WHERE s.game=? AND s.games>0 ORDER BY s.wins DESC, s.games ASC LIMIT 3", (cid, key))
+        cur.execute("SELECT s.user_id,s.games,s.wins FROM game_stats s JOIN users u ON u.user_id=s.user_id AND u.chat_id=%s AND u.left_chat=0 WHERE s.game=%s AND s.games>0 ORDER BY s.wins DESC, s.games ASC LIMIT 3", (cid, key))
         rows = cur.fetchall()
         if rows: mini.append((title, rows))
     if not allr and not bun and not mini: return await m.reply("🎮 <b>ИГРОВОЙ ТОП</b>\n" + HR + "\nВ игры ещё никто не играл. Начни: «мафия создать» или «бункер создать».")
@@ -1818,7 +1881,7 @@ async def cmd_list(m: types.Message, cmd: CommandObject = None):
     if m.chat.type == "private" or not await is_admin(m.chat.id, m.from_user.id): return
     if ((cmd.args if cmd else "") or "").strip().lower().startswith("анкет"): return await cmd_anketas(m)
     wm = week_msgs_map(m.chat.id)
-    cur.execute("SELECT user_id,tg_name,rp_nick,anketa_done,post_count,rest_until FROM users WHERE chat_id=? AND left_chat=0", (m.chat.id,))
+    cur.execute("SELECT user_id,tg_name,rp_nick,anketa_done,post_count,rest_until FROM users WHERE chat_id=%s AND left_chat=0", (m.chat.id,))
     rows = cur.fetchall(); now = time.time()
     if not rows: return await m.reply("Пусто.")
     lines = [f"• {mention(u,n,nick)} — посты {p}/{POST_NORM}, сообщ. {wm.get(u,0)}/{MSG_NORM_WEEK}, {'🛌' if r>now else ''}{'📋' if not d else ''}" for u, n, nick, d, p, r in rows]
@@ -1837,7 +1900,7 @@ RP_ACTIONS = {"обнять":"обнял","поцеловать":"поцелов
     "делать_секс":"занялся сексом с","сжечь":"сжёг","ущипнуть":"ущипнул","ударить":"ударил","укусить":"укусил","куснуть":"куснул",
     "убить":"убил","шлепнуть":"шлёпнул","облизать":"облизал"}
 def custom_list(cid, uid):
-    cur.execute("SELECT id,name,emoji,text FROM custom_rpd WHERE chat_id=? AND user_id=? ORDER BY id", (cid, uid)); return cur.fetchall()
+    cur.execute("SELECT id,name,emoji,text FROM custom_rpd WHERE chat_id=%s AND user_id=%s ORDER BY id", (cid, uid)); return cur.fetchall()
 def find_action(cid, uid, args):
     """Личная рпд (приоритет) или базовая. -> (вид, название, эмодзи, текст, остаток аргументов) или None."""
     low = (args or "").lower().strip(); best = None
@@ -1874,14 +1937,14 @@ async def rpd(m: types.Message, cmd: CommandObject):
         mine = custom_list(cid, me.id)
         if any(n == name for _, n, _, _ in mine): return await m.reply("У тебя уже есть рпд с таким названием.")
         if len(mine) >= RPD_MAX: return await m.reply(f"Лимит {RPD_MAX} рпд. Удали лишнее: «-рпд [номер или название]».")
-        cur.execute("INSERT INTO custom_rpd(chat_id,user_id,name,emoji,text) VALUES(?,?,?,?,?)", (cid, me.id, name, emoji, text)); conn.commit()
+        cur.execute("INSERT INTO custom_rpd(chat_id,user_id,name,emoji,text) VALUES(%s,%s,%s,%s,%s)", (cid, me.id, name, emoji, text)); conn.commit()
         return await m.reply(f"🌟 Рпд «{esc(name)}» создана ({len(mine)+1}/{RPD_MAX}). Использовать: «{esc(name)}» + цель (слово «рпд» не нужно).")
     if sl == "удалить":
         mine = custom_list(cid, me.id)
         if not tail: return await m.reply("Что удалить? <code>-рпд [номер или название]</code>")
         row = mine[int(tail) - 1] if tail.isdigit() and 1 <= int(tail) <= len(mine) else next((r for r in mine if r[1] == tail.lower()), None)
         if not row: return await m.reply("Не нашёл такую рпд. Номера — в «рпд список».")
-        cur.execute("DELETE FROM custom_rpd WHERE id=?", (row[0],)); conn.commit()
+        cur.execute("DELETE FROM custom_rpd WHERE id=%s", (row[0],)); conn.commit()
         return await m.reply(f"🪽 Рпд «{esc(row[1])}» удалена.")
     if sl in ("список", "лист", "list"):
         lines = [base_rpd_text()]; mine = custom_list(cid, me.id)
@@ -1948,7 +2011,7 @@ async def report_reply(m: types.Message):
     await m.reply(f"🪽 Логосу птичка напела, что здесь правила нарушают. {mention(m.from_user.id,m.from_user.full_name)} жалуется на {mention(t.id,t.full_name)}. Разберётесь?")
 
 # ---------- Сетка / глобан (хранится в БД) ----------
-GRID = {r[0] for r in cur.execute("SELECT chat_id FROM grid")}
+cur.execute("SELECT chat_id FROM grid"); GRID = {r[0] for r in cur.fetchall()}
 async def chat_title(cid):
     try: return (await bot.get_chat(cid)).title or str(cid)
     except Exception: return str(cid)
@@ -1959,7 +2022,7 @@ async def cmd_grid(m: types.Message, cmd: CommandObject):
     ids = [x for x in (cmd.args or "").split() if x.lstrip("-").isdigit()]
     if not ids and m.chat.type != "private": ids = [str(m.chat.id)]
     for x in ids:
-        GRID.add(int(x)); cur.execute("INSERT OR IGNORE INTO grid(chat_id) VALUES(?)", (int(x),))
+        GRID.add(int(x)); cur.execute("INSERT INTO grid(chat_id) VALUES(%s) ON CONFLICT DO NOTHING", (int(x),))
     conn.commit()
     mc = main_chat(); lines = [f"{'⭐' if c == mc else '▫️'} {esc(await chat_title(c))} <code>{c}</code>" for c in sorted(GRID)]
     await m.reply(f"🦇 <b>Сетка: {len(GRID)}</b>\n" + ("\n".join(lines) or "—") + "\n\n<i>Выбрать главную беседу: «главная»</i>")
@@ -1974,7 +2037,7 @@ async def cmd_main(m: types.Message, cmd: CommandObject = None):
     if a in ("тут", "здесь", "эта", "эту", "here") and m.chat.type != "private": target = m.chat.id
     elif a.lstrip("-").isdigit(): target = int(a)
     if target is not None:
-        GRID.add(target); cur.execute("INSERT OR IGNORE INTO grid(chat_id) VALUES(?)", (target,)); conn.commit(); set_main_chat(target)
+        GRID.add(target); cur.execute("INSERT INTO grid(chat_id) VALUES(%s) ON CONFLICT DO NOTHING", (target,)); conn.commit(); set_main_chat(target)
         return await m.reply(f"⭐ Главная беседа сетки: <b>{esc(await chat_title(target))}</b>\nТут засчитываются «#» посты. В остальных беседах сетки ({max(0, len(GRID) - 1)}) бот молчит и умеет только банить.")
     chats = set(GRID)
     if m.chat.type != "private": chats.add(m.chat.id)
@@ -1989,7 +2052,7 @@ async def main_cb(c: types.CallbackQuery):
     if c.from_user.id != OWNER_ID: return await c.answer("Это решает создатель.", show_alert=True)
     cid = int(c.data[3:])
     if cid:
-        GRID.add(cid); cur.execute("INSERT OR IGNORE INTO grid(chat_id) VALUES(?)", (cid,)); conn.commit()
+        GRID.add(cid); cur.execute("INSERT INTO grid(chat_id) VALUES(%s) ON CONFLICT DO NOTHING", (cid,)); conn.commit()
     set_main_chat(cid)
     txt = f"⭐ Главная беседа сетки: <b>{esc(await chat_title(cid))}</b>\nВ остальных беседах бот молчит и умеет только банить." if cid else "🦇 Главная беседа снята: бот говорит везде."
     try: await c.message.edit_text(txt)
@@ -2023,7 +2086,7 @@ async def cmd_balance(m: types.Message):
 async def cmd_daily(m: types.Message):
     if m.chat.type == "private": return
     ensure_user(m.chat.id, m.from_user)
-    cur.execute("SELECT last_daily FROM users WHERE chat_id=? AND user_id=?", (m.chat.id, m.from_user.id)); last = cur.fetchone()[0] or 0
+    cur.execute("SELECT last_daily FROM users WHERE chat_id=%s AND user_id=%s", (m.chat.id, m.from_user.id)); last = cur.fetchone()[0] or 0
     left = DAY - (time.time() - last)
     if left > 0: return await m.reply(f"Уже брал. Жди {fmt_dur(left)}.")
     amt = random.randint(50, 100)
@@ -2154,7 +2217,7 @@ async def cmd_quit_job(m: types.Message):
 async def cmd_work(m: types.Message):
     if m.chat.type == "private": return
     cid, uid = m.chat.id, m.from_user.id; ensure_user(cid, m.from_user)
-    cur.execute("SELECT job,last_work FROM users WHERE chat_id=? AND user_id=?", (cid, uid)); job, last = cur.fetchone()
+    cur.execute("SELECT job,last_work FROM users WHERE chat_id=%s AND user_id=%s", (cid, uid)); job, last = cur.fetchone()
     if job not in JOBS: return await m.reply("💼 Ты безработный. Сначала: «устроиться на работу».")
     left = WORK_COOLDOWN_MIN*60 - (time.time() - (last or 0))
     if left > 0: return await m.reply(f"💼 Смена закончилась. Отдохни ещё {fmt_dur(left)}.")
@@ -2183,7 +2246,7 @@ async def cmd_award(m: types.Message, cmd: CommandObject):
     if uid == 0: return await m.reply(UNKNOWN_AT)
     text = clip(text, 60)
     if uid is None or not text: return await m.reply("Кого и чем: «наградить @ник секси» или ответом на сообщение.")
-    cur.execute("INSERT INTO awards(chat_id,user_id,name,issued_by,issued_at) VALUES(?,?,?,?,?)", (m.chat.id, uid, text, m.from_user.id, time.time())); conn.commit()
+    cur.execute("INSERT INTO awards(chat_id,user_id,name,issued_by,issued_at) VALUES(%s,%s,%s,%s,%s)", (m.chat.id, uid, text, m.from_user.id, time.time())); conn.commit()
     await m.reply(f"🪽 {mention(uid, name)} награждён: {esc(text)}.")
 
 # ---------- Игры (мини-игры в работе; мафия — полноценная, ниже) ----------
@@ -2222,7 +2285,7 @@ async def cmd_quote(m: types.Message):
 @dp.message(Command("quote_add", "цитируй"))
 async def cmd_quote_add(m: types.Message, cmd: CommandObject):
     if not cmd.args or not await is_admin(m.chat.id, m.from_user.id): return
-    cur.execute("INSERT INTO quotes_lib(text) VALUES(?)", (clip(cmd.args, 500),)); conn.commit()
+    cur.execute("INSERT INTO quotes_lib(text) VALUES(%s)", (clip(cmd.args, 500),)); conn.commit()
     await m.reply("🦇 Записал. Может, пригодится.")
 SIGNS = {"овен":"♈","телец":"♉","близнецы":"♊","рак":"♋","лев":"♌","дева":"♍","весы":"♎","скорпион":"♏","стрелец":"♐","козерог":"♑","водолей":"♒","рыбы":"♓"}
 @dp.message(Command("horoscope", "гороскоп"))
@@ -2293,7 +2356,7 @@ async def logos_choose(m: types.Message):
 @dp.message(Command("who", "кто"))
 async def cmd_who(m: types.Message):
     if m.chat.type == "private": return
-    cur.execute("SELECT user_id,tg_name FROM users WHERE chat_id=? AND left_chat=0 ORDER BY RANDOM() LIMIT 1", (m.chat.id,)); r = cur.fetchone()
+    cur.execute("SELECT user_id,tg_name FROM users WHERE chat_id=%s AND left_chat=0 ORDER BY RANDOM() LIMIT 1", (m.chat.id,)); r = cur.fetchone()
     if not r: return await m.reply("Никого.")
     await m.reply(f"🦇 {mention(r[0],r[1])}. Наверное.")
 @dp.message(Command("remind", "напомни"))
@@ -2306,7 +2369,7 @@ async def cmd_remind(m: types.Message, cmd: CommandObject):
     m2 = re.match(r"(\d+)\s*([мчд])", when.strip())
     if not m2: return await m.reply("Время: 10м/2ч/1д")
     due = time.time() + int(m2.group(1))*{"м": 60, "ч": 3600, "д": 86400}[m2.group(2)]
-    cur.execute("INSERT INTO reminders(chat_id,user_id,text,due) VALUES(?,?,?,?)", (m.chat.id, m.from_user.id, clip(text, 300), due)); conn.commit()
+    cur.execute("INSERT INTO reminders(chat_id,user_id,text,due) VALUES(%s,%s,%s,%s)", (m.chat.id, m.from_user.id, clip(text, 300), due)); conn.commit()
     await m.reply("🦇 Запомнил. Напомню. Может быть.")
 
 # ---------- Хелп ----------
@@ -2587,8 +2650,8 @@ async def mafia_pm(uid, text, kb=None):
     except Exception: return False
 
 def mafia_save_stats(uid, win):
-    cur.execute("INSERT OR IGNORE INTO mafia_stats(user_id) VALUES(?)", (uid,))
-    cur.execute("UPDATE mafia_stats SET games=games+1, wins=wins+? WHERE user_id=?", (1 if win else 0, uid)); conn.commit()
+    cur.execute("INSERT INTO mafia_stats(user_id) VALUES(%s) ON CONFLICT DO NOTHING", (uid,))
+    cur.execute("UPDATE mafia_stats SET games=games+1, wins=wins+%s WHERE user_id=%s", (1 if win else 0, uid)); conn.commit()
 
 def mf_lobby_text(g):
     names = "\n".join(f"• {esc(p['username'])}" for p in g["players"]) or "—"
@@ -2612,7 +2675,7 @@ def mf_cleanup(g):
 
 @dp.message(Command("mafia_stats", "мафия_статы"))
 async def mf_stats(m: types.Message):
-    cur.execute("SELECT games,wins FROM mafia_stats WHERE user_id=?", (m.from_user.id,)); r = cur.fetchone() or (0, 0)
+    cur.execute("SELECT games,wins FROM mafia_stats WHERE user_id=%s", (m.from_user.id,)); r = cur.fetchone() or (0, 0)
     await m.reply(f"🎭 Мафия: игр — <b>{r[0]}</b>, побед — <b>{r[1]}</b>")
 @dp.message(Command("mafia_roles", "мафия_роли"))
 async def mf_roles(m: types.Message):
@@ -2908,7 +2971,6 @@ async def mf_end_game(g, winner):
 BUNKER_MIN, BUNKER_MAX = 4, 12
 BUNKER_DISC_SEC, BUNKER_VOTE_SEC = 60, 45
 BUNKER_REWARD_WIN, BUNKER_REWARD_LOSE = 120, 20
-cur.execute("CREATE TABLE IF NOT EXISTS bunker_stats (user_id INTEGER PRIMARY KEY,games INTEGER DEFAULT 0,wins INTEGER DEFAULT 0)"); conn.commit()
 BN_CATASTROPHES = ["☢️ Ядерная война: на поверхности радиация", "🧟 Вирус: заражённые заполонили города", "🌊 Мегацунами смыло побережья",
                    "☄️ Падение астероида: пыль закрыла солнце на годы", "🌋 Извержение супервулкана: ядерная зима", "🤖 Восстание машин: техника против людей",
                    "🧪 Утечка химического оружия: воздух отравлен", "🥶 Новый ледниковый период: -60° на улице", "🔥 Солнечная вспышка: всё сгорело, нет электричества",
@@ -2958,8 +3020,8 @@ def bn_get(cid): return BUNKER_STATE.get(cid)
 def bn_player(g, uid): return next((p for p in g["players"] if p["user_id"] == uid), None)
 def bn_alive(g): return [p for p in g["players"] if p["alive"]]
 def bn_save_stats(uid, win):
-    cur.execute("INSERT OR IGNORE INTO bunker_stats(user_id) VALUES(?)", (uid,))
-    cur.execute("UPDATE bunker_stats SET games=games+1, wins=wins+? WHERE user_id=?", (1 if win else 0, uid)); conn.commit()
+    cur.execute("INSERT INTO bunker_stats(user_id) VALUES(%s) ON CONFLICT DO NOTHING", (uid,))
+    cur.execute("UPDATE bunker_stats SET games=games+1, wins=wins+%s WHERE user_id=%s", (1 if win else 0, uid)); conn.commit()
 def bn_lobby_text(g):
     names = "\n".join(f"• {mention(p['user_id'], p['username'])}" for p in g["players"]) or "—"
     return f"🏚 <b>Лобби бункера</b>\nИгроков: {len(g['players'])}/{BUNKER_MAX} (мин. {BUNKER_MIN})\n\n{names}"
@@ -3051,7 +3113,7 @@ async def cmd_bunker(m: types.Message, cmd: CommandObject = None):
         if g.get("task"): g["task"].cancel()
         bn_cleanup(g); return await m.reply("🏚 Игра отменена.")
     if args in ("статы", "stats"):
-        cur.execute("SELECT games,wins FROM bunker_stats WHERE user_id=?", (u.id,)); r = cur.fetchone() or (0, 0)
+        cur.execute("SELECT games,wins FROM bunker_stats WHERE user_id=%s", (u.id,)); r = cur.fetchone() or (0, 0)
         return await m.reply(f"🏚 Бункер: игр — <b>{r[0]}</b>, побед — <b>{r[1]}</b>")
     if g: return await m.reply(f"🏚 <b>Бункер</b> — фаза: {g['phase']}\nИгроков: {len(g['players'])}")
     await m.reply(f"🏚 <b>Бункер</b> ({BUNKER_MIN}–{BUNKER_MAX} игроков)\nКатастрофа, мест в бункере вдвое меньше, чем людей. Раунд за раундом открываются карты, и вы голосуете, кого выгнать.\n\n"
@@ -3089,10 +3151,9 @@ async def bn_cb(c: types.CallbackQuery):
     await c.answer()
 
 # ---------- Мини-игры: крокодил, виселица, викторина + мини-игры на работах ----------
-cur.execute("CREATE TABLE IF NOT EXISTS game_stats (user_id INTEGER, game TEXT, games INTEGER DEFAULT 0, wins INTEGER DEFAULT 0, PRIMARY KEY(user_id,game))"); conn.commit()
 def gstat(uid, game, win):
-    cur.execute("INSERT OR IGNORE INTO game_stats(user_id,game) VALUES(?,?)", (uid, game))
-    cur.execute("UPDATE game_stats SET games=games+1, wins=wins+? WHERE user_id=? AND game=?", (1 if win else 0, uid, game)); conn.commit()
+    cur.execute("INSERT INTO game_stats(user_id,game) VALUES(%s,%s) ON CONFLICT DO NOTHING", (uid, game))
+    cur.execute("UPDATE game_stats SET games=games+1, wins=wins+%s WHERE user_id=%s AND game=%s", (1 if win else 0, uid, game)); conn.commit()
 def gnorm(t): return re.sub(r"\s+", " ", (t or "").lower().replace("ё", "е")).strip(" .,!?:;…«»\"'")
 def gpay(cid, uid, name, amt):
     ensure_user(cid, types.User(id=uid, is_bot=False, first_name=name)); add_logs(cid, uid, amt)
@@ -3320,7 +3381,7 @@ async def wk_cb(c: types.CallbackQuery):
 # Напоминает и созывает админов, закрывает чат (пишут только админы), показывает итоги недели.
 # Админ засчитывает забытые посты командой «пост», потом «чистка конец» — чат открывается, счётчики обнуляются.
 def cleanup_active(chat_id):
-    cur.execute("SELECT 1 FROM cleanup_state WHERE chat_id=?", (chat_id,)); return cur.fetchone() is not None
+    cur.execute("SELECT 1 FROM cleanup_state WHERE chat_id=%s", (chat_id,)); return cur.fetchone() is not None
 def full_perms():
     return types.ChatPermissions(can_send_messages=True, can_send_audios=True, can_send_documents=True, can_send_photos=True, can_send_videos=True, can_send_video_notes=True, can_send_voice_notes=True, can_send_polls=True, can_send_other_messages=True, can_add_web_page_previews=True, can_invite_users=True)
 async def send_lines(chat_id, header, lines):
@@ -3332,7 +3393,7 @@ async def send_lines(chat_id, header, lines):
 
 def cleanup_groups(chat_id, admins):
     now = time.time(); g = {"ok": [], "posts": [], "new": [], "rest": []}; wm = week_msgs_map(chat_id)
-    cur.execute("SELECT user_id,tg_name,rp_nick,post_count,rest_until,joined,tag FROM users WHERE chat_id=? AND left_chat=0", (chat_id,))
+    cur.execute("SELECT user_id,tg_name,rp_nick,post_count,rest_until,joined,tag FROM users WHERE chat_id=%s AND left_chat=0", (chat_id,))
     for uid, name, nick, posts, rest, joined, tg in cur.fetchall():
         if uid in admins: continue
         msgs = wm.get(uid, 0)
@@ -3377,20 +3438,20 @@ async def start_cleanup(chat_id):
         await bot.send_message(chat_id, "🔒 Чат закрыт: пишут только админы.")
     except Exception as e:
         await bot.send_message(chat_id, f"🪽 Не смог закрыть чат: {esc(e)}{NO_RIGHTS}")
-    cur.execute("INSERT OR REPLACE INTO cleanup_state(chat_id,started,perms) VALUES(?,?,?)", (chat_id, time.time(), perms)); conn.commit()
+    cur.execute("INSERT INTO cleanup_state(chat_id,started,perms) VALUES(%s,%s,%s) ON CONFLICT (chat_id) DO UPDATE SET started=EXCLUDED.started, perms=EXCLUDED.perms", (chat_id, time.time(), perms)); conn.commit()
     await send_cleanup_report(chat_id)
     return True
 
 async def end_cleanup(chat_id):
-    cur.execute("SELECT perms FROM cleanup_state WHERE chat_id=?", (chat_id,)); r = cur.fetchone()
+    cur.execute("SELECT perms FROM cleanup_state WHERE chat_id=%s", (chat_id,)); r = cur.fetchone()
     if not r: return False
     if r[0] != "NOLOCK":
         try: await bot.set_chat_permissions(chat_id, types.ChatPermissions.model_validate_json(r[0]) if r[0] else full_perms())
         except Exception as e:
             await bot.send_message(chat_id, f"🪽 Не смог открыть чат: {esc(e)}{NO_RIGHTS}\nОткрой вручную и повтори «чистка конец».")
             return False
-    cur.execute("UPDATE users SET post_count=0,flood_count=0 WHERE chat_id=?", (chat_id,))
-    cur.execute("DELETE FROM cleanup_state WHERE chat_id=?", (chat_id,)); conn.commit()
+    cur.execute("UPDATE users SET post_count=0,flood_count=0 WHERE chat_id=%s", (chat_id,))
+    cur.execute("DELETE FROM cleanup_state WHERE chat_id=%s", (chat_id,)); conn.commit()
     await bot.send_message(chat_id, "🔓 Чистка закончена. Чат открыт, счётчики недели обнулены. Новая неделя пошла.")
     return True
 
@@ -3414,7 +3475,7 @@ async def cmd_close(m: types.Message, cmd: CommandObject):
 
 def count_post_message(cid, msg_id):
     """True, если пост с этим message_id засчитан впервые."""
-    cur.execute("INSERT OR IGNORE INTO counted_posts(chat_id,message_id) VALUES(?,?)", (cid, msg_id)); conn.commit()
+    cur.execute("INSERT INTO counted_posts(chat_id,message_id) VALUES(%s,%s) ON CONFLICT DO NOTHING", (cid, msg_id)); conn.commit()
     return cur.rowcount == 1
 def msg_link(chat, msg_id):
     if getattr(chat, "username", None): return f"https://t.me/{chat.username}/{msg_id}"
@@ -3440,7 +3501,7 @@ async def cmd_addpost(m: types.Message, cmd: CommandObject):
             except ValueError: return await m.reply("Число постов — цифрой.")
         if n == 0 or abs(n) > 10: return await m.reply("От -10 до 10, не ноль.")
         if not get_user(cid, uid): return await m.reply(UNKNOWN_AT)
-        cur.execute("UPDATE users SET post_count=MAX(0,post_count+?) WHERE chat_id=? AND user_id=?", (n, cid, uid)); conn.commit()
+        cur.execute("UPDATE users SET post_count=GREATEST(0,post_count+%s) WHERE chat_id=%s AND user_id=%s", (n, cid, uid)); conn.commit()
         return await m.reply(f"📝 {name_of(cid, uid)}: {'пост засчитан' if n > 0 else 'пост снят'}. Теперь {get_user(cid, uid)[7]}/{POST_NORM}.")
     u = m.from_user; r = m.reply_to_message
     if r and r.from_user and r.from_user.id == u.id: mid, text = r.message_id, (r.text or r.caption or "")     # ответом на свой пост
@@ -3457,7 +3518,7 @@ async def cmd_addpost(m: types.Message, cmd: CommandObject):
         except Exception: return await m.reply("📝 Не смог проверить тебя в главной беседе.")
     if not count_post_message(cid, mid): return await m.reply("📝 Этот пост уже засчитан.")
     ensure_user(target, u)
-    cur.execute("UPDATE users SET post_count=post_count+1 WHERE chat_id=? AND user_id=?", (target, u.id)); conn.commit()
+    cur.execute("UPDATE users SET post_count=post_count+1 WHERE chat_id=%s AND user_id=%s", (target, u.id)); conn.commit()
     posts = get_user(target, u.id)[7]
     await m.reply(f"📝 Пост засчитан. Теперь {posts}/{POST_NORM}.")
     await notify_owner_post(m.chat, u, " (+пост" + (" → в главную)" if target != cid else ")"), posts, mid)
@@ -3473,21 +3534,21 @@ def bond_bar(p):
     if p > 0: k = max(1, k)
     return "▰" * k + "▱" * (10 - k)
 def bond_get(cid, a, b):
-    a, b = _pair(a, b); cur.execute("SELECT points FROM bonds WHERE chat_id=? AND user_a=? AND user_b=?", (cid, a, b)); r = cur.fetchone(); return r[0] if r else 0
+    a, b = _pair(a, b); cur.execute("SELECT points FROM bonds WHERE chat_id=%s AND user_a=%s AND user_b=%s", (cid, a, b)); r = cur.fetchone(); return r[0] if r else 0
 def bond_add(cid, a, b, pts, daily_cap=None):
     """-> (было, стало). daily_cap — суточный лимит бесплатных очков на пару (для подарков лимита нет)."""
     a, b = _pair(a, b); today = today_str()
-    cur.execute("SELECT points,day,day_gain FROM bonds WHERE chat_id=? AND user_a=? AND user_b=?", (cid, a, b)); r = cur.fetchone()
+    cur.execute("SELECT points,day,day_gain FROM bonds WHERE chat_id=%s AND user_a=%s AND user_b=%s", (cid, a, b)); r = cur.fetchone()
     p, d, g = r if r else (0, "", 0)
     if d != today: d, g = today, 0
     if daily_cap is not None: pts = max(0, min(pts, daily_cap - g))
     if pts <= 0 or p >= BOND_MAX: return p, p
     newp = min(BOND_MAX, p + pts)
     if daily_cap is not None: g += pts
-    cur.execute("INSERT OR REPLACE INTO bonds(chat_id,user_a,user_b,points,day,day_gain) VALUES(?,?,?,?,?,?)", (cid, a, b, newp, d, g)); conn.commit()
+    cur.execute("INSERT INTO bonds(chat_id,user_a,user_b,points,day,day_gain) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT (chat_id,user_a,user_b) DO UPDATE SET points=EXCLUDED.points, day=EXCLUDED.day, day_gain=EXCLUDED.day_gain", (cid, a, b, newp, d, g)); conn.commit()
     return p, newp
 def bond_top_line(cid, uid):
-    cur.execute("SELECT CASE WHEN user_a=? THEN user_b ELSE user_a END,points FROM bonds WHERE chat_id=? AND (user_a=? OR user_b=?) ORDER BY points DESC LIMIT 1", (uid, cid, uid, uid)); r = cur.fetchone()
+    cur.execute("SELECT CASE WHEN user_a=%s THEN user_b ELSE user_a END,points FROM bonds WHERE chat_id=%s AND (user_a=%s OR user_b=%s) ORDER BY points DESC LIMIT 1", (uid, cid, uid, uid)); r = cur.fetchone()
     return f"Лучшие отношения: {name_of(cid, r[0])} — {bond_label(r[1])} ({r[1]})" if r and r[1] > 0 else "Лучшие отношения: —"
 def bond_card(cid, a, b):
     p = bond_get(cid, a, b); lvl = bond_level(p); st = []
@@ -3504,7 +3565,7 @@ async def cmd_relations(m: types.Message, cmd: CommandObject = None):
     if tid == 0: return await m.reply(UNKNOWN_AT)
     if tid and tid != m.from_user.id: return await m.reply(bond_card(cid, m.from_user.id, tid))
     uid = m.from_user.id
-    cur.execute("SELECT CASE WHEN user_a=? THEN user_b ELSE user_a END,points FROM bonds WHERE chat_id=? AND (user_a=? OR user_b=?) AND points>0 ORDER BY points DESC LIMIT 8", (uid, cid, uid, uid)); rows = cur.fetchall()
+    cur.execute("SELECT CASE WHEN user_a=%s THEN user_b ELSE user_a END,points FROM bonds WHERE chat_id=%s AND (user_a=%s OR user_b=%s) AND points>0 ORDER BY points DESC LIMIT 8", (uid, cid, uid, uid)); rows = cur.fetchall()
     if not rows: return await m.reply("💞 Пока ни с кем. Рпд («рпд обнять» ответом) и плюшки из «магазин» растят шкалу.")
     await reply_lines(m, "💞 <b>Твои отношения:</b>", [f"{name_of(cid,o)} — {bond_label(p)} {bond_bar(p)} {p}" for o, p in rows])
 
@@ -3554,7 +3615,7 @@ async def shop_apply(cid, buyer, tid, key):
     if kind == "unwarn":
         if count_warns(cid, tid) == 0: return False, f"🪽 У {tn} нет активных варнов. Деньги целы."
         add_logs(cid, buyer, -price)
-        cur.execute("UPDATE punishments SET active=0 WHERE id=(SELECT id FROM punishments WHERE chat_id=? AND user_id=? AND kind='warn' AND active=1 AND (until=0 OR until>?) ORDER BY id DESC LIMIT 1)", (cid, tid, time.time())); conn.commit()
+        cur.execute("UPDATE punishments SET active=0 WHERE id=(SELECT id FROM punishments WHERE chat_id=%s AND user_id=%s AND kind='warn' AND active=1 AND (until=0 OR until>%s) ORDER BY id DESC LIMIT 1)", (cid, tid, time.time())); conn.commit()
         return True, f"🛒 {bn} купил(а) снятие варна для {tn} за {fmt_n(price)}. Варнов осталось: {count_warns(cid, tid)}."
     if kind in ("unmute", "unban"):
         try: mem = await bot.get_chat_member(cid, tid)
@@ -3567,7 +3628,7 @@ async def shop_apply(cid, buyer, tid, key):
             else: await bot.unban_chat_member(cid, tid, only_if_banned=True)
         except Exception as e:
             add_logs(cid, buyer, price); return False, f"🪽 Не вышло: {esc(e)}{NO_RIGHTS}\nДеньги вернул."
-        cur.execute("UPDATE punishments SET active=0 WHERE chat_id=? AND user_id=? AND kind=?", (cid, tid, "mute" if kind == "unmute" else "ban")); conn.commit()
+        cur.execute("UPDATE punishments SET active=0 WHERE chat_id=%s AND user_id=%s AND kind=%s", (cid, tid, "mute" if kind == "unmute" else "ban")); conn.commit()
         return True, f"🛒 {bn} купил(а) {key} для {tn} за {fmt_n(price)}. {'Говори тише.' if kind == 'unmute' else 'С возвращением. Не подведи.'}"
     add_logs(cid, buyer, -price); old, new = bond_add(cid, buyer, tid, item["pts"])
     txt = f"{item['emoji']} {bn} дарит {tn}: {item['desc']} (−{fmt_n(price)}).\n{bond_label(new)} {bond_bar(new)} {new}/{BOND_MAX} (+{new - old})"
@@ -3610,14 +3671,14 @@ async def shop_dm_cb(c: types.CallbackQuery):
 
 # ================== КРЕДИТЫ ==================
 def credit_score(cid, uid):
-    cur.execute("SELECT credit_score FROM users WHERE chat_id=? AND user_id=?", (cid, uid)); r = cur.fetchone(); return r[0] if r and r[0] is not None else CREDIT_START
+    cur.execute("SELECT credit_score FROM users WHERE chat_id=%s AND user_id=%s", (cid, uid)); r = cur.fetchone(); return r[0] if r and r[0] is not None else CREDIT_START
 def set_score(cid, uid, val):
-    cur.execute("UPDATE users SET credit_score=? WHERE chat_id=? AND user_id=?", (max(CREDIT_MIN, min(CREDIT_MAX, int(val))), cid, uid)); conn.commit()
+    cur.execute("UPDATE users SET credit_score=%s WHERE chat_id=%s AND user_id=%s", (max(CREDIT_MIN, min(CREDIT_MAX, int(val))), cid, uid)); conn.commit()
 def credit_limit(score): return 500 + (score - CREDIT_MIN) * 10     # 300 → 500, 600 → 3500, 850 → 6000
 def score_label(s):
     return "💀 ужасный" if s < 400 else "😬 плохой" if s < 500 else "🙂 нормальный" if s < 650 else "😎 хороший" if s < 750 else "👑 отличный"
 def active_loan(cid, uid):
-    cur.execute("SELECT id,principal,debt,taken,due,last_penalty FROM loans WHERE chat_id=? AND user_id=? AND status='active'", (cid, uid)); return cur.fetchone()
+    cur.execute("SELECT id,principal,debt,taken,due,last_penalty FROM loans WHERE chat_id=%s AND user_id=%s AND status='active'", (cid, uid)); return cur.fetchone()
 @dp.message(Command("credit", "кредит"))
 async def cmd_credit(m: types.Message, cmd: CommandObject = None):
     """кредит [сумма] — взять; вернуть кредит [сумма]; банкротство."""
@@ -3627,7 +3688,7 @@ async def cmd_credit(m: types.Message, cmd: CommandObject = None):
     if sub in ("вернуть", "погасить", "repay"): return await credit_repay(m, tail.strip())
     if sub in ("банкротство", "bankrupt"): return await cmd_bankruptcy(m)
     now = time.time(); score = credit_score(cid, uid); loan = active_loan(cid, uid)
-    cur.execute("SELECT bankrupt_until FROM users WHERE chat_id=? AND user_id=?", (cid, uid)); bk = cur.fetchone()[0] or 0
+    cur.execute("SELECT bankrupt_until FROM users WHERE chat_id=%s AND user_id=%s", (cid, uid)); bk = cur.fetchone()[0] or 0
     if not sub.isdigit():
         txt = (f"🏦 <b>Кредит Логоса</b>\nРейтинг: {score} ({score_label(score)}). Лимит: {fmt_n(credit_limit(score))}.\n"
                f"Условия: возврат через {days_word(CREDIT_DAYS)}, процент {int(CREDIT_RATE*100)}%. Просрочка — штраф {int(CREDIT_PENALTY*100)}% долга за каждые сутки и минус к рейтингу. "
@@ -3643,7 +3704,7 @@ async def cmd_credit(m: types.Message, cmd: CommandObject = None):
     if amount < 100: return await m.reply("🏦 Минимум 100.")
     if amount > lim: return await m.reply(f"🏦 С рейтингом {score} максимум {fmt_n(lim)}.")
     debt = -(-amount * (100 + int(CREDIT_RATE * 100)) // 100); due = now + CREDIT_DAYS * DAY
-    cur.execute("INSERT INTO loans(chat_id,user_id,principal,debt,taken,due) VALUES(?,?,?,?,?,?)", (cid, uid, amount, debt, now, due)); conn.commit()
+    cur.execute("INSERT INTO loans(chat_id,user_id,principal,debt,taken,due) VALUES(%s,%s,%s,%s,%s,%s)", (cid, uid, amount, debt, now, due)); conn.commit()
     add_logs(cid, uid, amount)
     await m.reply(f"🏦 Выдал {fmt_n(amount)} логсов. Вернуть {fmt_n(debt)} до {fmt_ts(due)}. Просрочишь — штраф и минус к рейтингу.")
 async def credit_repay(m, tail):
@@ -3659,10 +3720,10 @@ async def credit_repay(m, tail):
     if bal < pay: return await m.reply(f"🏦 Не хватает: нужно {fmt_n(pay)}, у тебя {fmt_n(bal)}.")
     add_logs(cid, uid, -pay)
     if pay >= debt:
-        cur.execute("UPDATE loans SET debt=0,status='paid' WHERE id=?", (lid,)); conn.commit()
+        cur.execute("UPDATE loans SET debt=0,status='paid' WHERE id=%s", (lid,)); conn.commit()
         on_time = time.time() <= due; set_score(cid, uid, credit_score(cid, uid) + (25 if on_time else 5))
         return await m.reply(f"🏦 Кредит погашен. {'Вовремя: рейтинг растёт.' if on_time else 'С опозданием, но рейтинг чуть поправлю.'} Рейтинг: {credit_score(cid, uid)}.")
-    cur.execute("UPDATE loans SET debt=debt-? WHERE id=?", (pay, lid)); conn.commit()
+    cur.execute("UPDATE loans SET debt=debt-%s WHERE id=%s", (pay, lid)); conn.commit()
     await m.reply(f"🏦 Принял {fmt_n(pay)}. Остаток долга: {fmt_n(debt - pay)}.")
 @dp.message(Command("bankruptcy", "банкротство"))
 async def cmd_bankruptcy(m: types.Message):
@@ -3681,17 +3742,17 @@ async def bankrupt_cb(c: types.CallbackQuery):
     loan = active_loan(cid, uid)
     if not loan: await c.message.edit_text("🏦 Долга уже нет."); return await c.answer()
     now = time.time()
-    cur.execute("UPDATE loans SET status='bankrupt' WHERE id=?", (loan[0],))
-    cur.execute("UPDATE users SET balance=0,credit_score=?,bankrupt_until=? WHERE chat_id=? AND user_id=?", (CREDIT_MIN, now + BANKRUPT_DAYS * DAY, cid, uid)); conn.commit()
+    cur.execute("UPDATE loans SET status='bankrupt' WHERE id=%s", (loan[0],))
+    cur.execute("UPDATE users SET balance=0,credit_score=%s,bankrupt_until=%s WHERE chat_id=%s AND user_id=%s", (CREDIT_MIN, now + BANKRUPT_DAYS * DAY, cid, uid)); conn.commit()
     await c.message.edit_text(f"🏴 {mention(uid, c.from_user.full_name)} объявлен банкротом. Долг списан, баланс обнулён, рейтинг {CREDIT_MIN}. Кредиты закрыты до {fmt_ts(now + BANKRUPT_DAYS * DAY)}.")
     await c.answer()
 async def loans_check():
     """Раз в час: просроченные кредиты — штраф и минус к рейтингу (первый раз сразу, дальше раз в сутки)."""
     now = time.time()
-    cur.execute("SELECT id,chat_id,user_id,debt,last_penalty FROM loans WHERE status='active' AND due<?", (now,))
+    cur.execute("SELECT id,chat_id,user_id,debt,last_penalty FROM loans WHERE status='active' AND due<%s", (now,))
     for lid, cid, uid, debt, lastp in cur.fetchall():
         if lastp and now - lastp < DAY: continue
-        pen = max(1, int(debt * CREDIT_PENALTY)); cur.execute("UPDATE loans SET debt=debt+?,last_penalty=? WHERE id=?", (pen, now, lid)); conn.commit()
+        pen = max(1, int(debt * CREDIT_PENALTY)); cur.execute("UPDATE loans SET debt=debt+%s,last_penalty=%s WHERE id=%s", (pen, now, lid)); conn.commit()
         set_score(cid, uid, credit_score(cid, uid) - (50 if not lastp else 25))
         try: await bot.send_message(cid, f"🏦 {name_of(cid, uid)} просрочил кредит. Штраф {fmt_n(pen)}, долг {fmt_n(debt + pen)}. Рейтинг: {credit_score(cid, uid)}. Верни долг («вернуть кредит») или подай на «банкротство».")
         except Exception: pass
@@ -3711,7 +3772,7 @@ async def hashtag_post(m):
     if not u or u.is_bot or not text or text.startswith("/"): return
     src = m.chat.id; mc = main_chat(); target = mc or src
     for tg in {norm_tag(x) for x in POST_TAG_RE.findall(text)}:
-        cur.execute("SELECT 1 FROM hashtags WHERE tag=? AND user_id=?", (tg, u.id))
+        cur.execute("SELECT 1 FROM hashtags WHERE tag=%s AND user_id=%s", (tg, u.id))
         if not cur.fetchone(): continue
         if target != src:                                   # игрок должен быть в главной беседе
             try:
@@ -3719,7 +3780,7 @@ async def hashtag_post(m):
             except Exception: return
         if not count_post_message(src, m.message_id): return        # дедуп по исходной беседе
         ensure_user(target, u)
-        cur.execute("UPDATE users SET post_count=post_count+1 WHERE chat_id=? AND user_id=?", (target, u.id)); conn.commit()
+        cur.execute("UPDATE users SET post_count=post_count+1 WHERE chat_id=%s AND user_id=%s", (target, u.id)); conn.commit()
         await notify_owner_post(m.chat, u, f" (#{tg}{' → в главную' if target != src else ''})", get_user(target, u.id)[7], m.message_id)
         return
 
@@ -3733,9 +3794,9 @@ async def track(m: types.Message):
     text = m.text or m.caption or ""
     if not text or text.startswith("/"): return
     ensure_user(m.chat.id, u); now = time.time()
-    cur.execute("UPDATE users SET last_active=? WHERE chat_id=? AND user_id=?", (now, m.chat.id, u.id))
+    cur.execute("UPDATE users SET last_active=%s WHERE chat_id=%s AND user_id=%s", (now, m.chat.id, u.id))
     # статистика сообщений по дням (топ дня/недели/месяца/всего, норма на чистке)
-    cur.execute("INSERT INTO msg_stats(chat_id,user_id,day,cnt) VALUES(?,?,?,1) ON CONFLICT(chat_id,user_id,day) DO UPDATE SET cnt=cnt+1", (m.chat.id, u.id, today_str()))
+    cur.execute("INSERT INTO msg_stats(chat_id,user_id,day,cnt) VALUES(%s,%s,%s,1) ON CONFLICT(chat_id,user_id,day) DO UPDATE SET cnt=cnt+1", (m.chat.id, u.id, today_str()))
     conn.commit()
     # пост с хештегом #… из анкеты засчитывается в норму постов автоматически (раз на сообщение)
     await hashtag_post(m)
@@ -3754,7 +3815,7 @@ async def hourly_check():
         if cleanup_active(chat_id) or is_silent(chat_id): continue    # чат закрыт на чистку / неглавная беседа сетки — кики не трогаем
         admins = await admin_ids(chat_id)      # один запрос на чат, а не на каждого юзера
         if admins is None: continue            # чат недоступен — никого не трогаем
-        cur.execute("SELECT user_id,tg_name,rp_nick,anketa_deadline,anketa_done,rest_until,last_active,last_ping FROM users WHERE chat_id=? AND left_chat=0", (chat_id,))
+        cur.execute("SELECT user_id,tg_name,rp_nick,anketa_deadline,anketa_done,rest_until,last_active,last_ping FROM users WHERE chat_id=%s AND left_chat=0", (chat_id,))
         for uid, name, nick, deadline, done, rest, last_active, last_ping in cur.fetchall():
             if uid in admins: continue
             mt = mention(uid, name, nick)
@@ -3762,7 +3823,7 @@ async def hourly_check():
                 if not done:
                     if now > deadline:
                         await bot.ban_chat_member(chat_id, uid); await bot.unban_chat_member(chat_id, uid, only_if_banned=True)
-                        cur.execute("DELETE FROM users WHERE chat_id=? AND user_id=?", (chat_id, uid)); conn.commit()
+                        cur.execute("DELETE FROM users WHERE chat_id=%s AND user_id=%s", (chat_id, uid)); conn.commit()
                         await bot.send_message(chat_id, f"🦇 {mt} исключён: анкета не сдана. Мне было лень ждать.")
                         continue
                     if deadline - now < DAY and now - last_ping > DAY:
@@ -3770,7 +3831,7 @@ async def hourly_check():
                         await bot.send_message(chat_id, f"🪽 {mt}, меньше суток на анкету. Шевелись.")
                 if rest < now and now - last_active > INACTIVE_KICK_DAYS*DAY:
                     await bot.ban_chat_member(chat_id, uid); await bot.unban_chat_member(chat_id, uid, only_if_banned=True)
-                    cur.execute("DELETE FROM users WHERE chat_id=? AND user_id=?", (chat_id, uid)); conn.commit()
+                    cur.execute("DELETE FROM users WHERE chat_id=%s AND user_id=%s", (chat_id, uid)); conn.commit()
                     await bot.send_message(chat_id, f"🦇 {mt} исключён за неактив ({days_word(INACTIVE_KICK_DAYS)}). Мне похуй.")
             except Exception as e: print(f"Ошибка {uid}:{e}")
 
@@ -3790,11 +3851,11 @@ async def monday_close():
         except Exception as e: print(f"Закрытие чистки {cid}:{e}")
 
 async def remind_check():
-    cur.execute("SELECT id,chat_id,user_id,text FROM reminders WHERE done=0 AND due<=?", (time.time(),))
+    cur.execute("SELECT id,chat_id,user_id,text FROM reminders WHERE done=0 AND due<=%s", (time.time(),))
     for rid, chat_id, uid, text in cur.fetchall():
         try: await bot.send_message(chat_id, f"🦇 {name_of(chat_id,uid)}, ты должен: {esc(text)}")
         except Exception: pass
-        cur.execute("UPDATE reminders SET done=1 WHERE id=?", (rid,)); conn.commit()
+        cur.execute("UPDATE reminders SET done=1 WHERE id=%s", (rid,)); conn.commit()
 
 # ---------- Запуск ----------
 async def main():

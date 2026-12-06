@@ -36,7 +36,7 @@ async def track(m: types.Message):
     cur.execute("UPDATE users SET last_active=%s WHERE chat_id=%s AND user_id=%s", (now, m.chat.id, u.id))
     cur.execute(
         "INSERT INTO msg_stats(chat_id,user_id,day,cnt) VALUES(%s,%s,%s,1) "
-        "ON CONFLICT(chat_id,user_id,day) DO UPDATE SET cnt=cnt+1",
+        "ON CONFLICT(chat_id,user_id,day) DO UPDATE SET cnt=msg_stats.cnt+1",
         (m.chat.id, u.id, today_str()),
     )
     conn.commit()

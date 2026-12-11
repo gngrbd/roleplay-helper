@@ -1,8 +1,10 @@
 import asyncio
+import re
 import time
 
-from aiogram import Router, types
+from aiogram import F, Router, types
 from aiogram.filters import Command, CommandObject
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from config import DAY, MSG_NORM_WEEK, NEW_DAYS, OWNER_ID, POST_MIN_LEN, POST_NORM
 from core.db import conn, cur
@@ -12,9 +14,11 @@ from core.utils import (
     POST_TAG_RE,
     UNKNOWN_AT,
     admin_ids,
+    bind_tag,
     bot,
     ensure_user,
     esc,
+    fmt_ts,
     full_perms,
     get_user,
     is_admin,
@@ -24,7 +28,14 @@ from core.utils import (
     name_of,
     norm_tag,
     pick_target,
+    reply_lines,
+    resolve,
     send_lines,
+    tag_disp,
+    tag_owner,
+    to_staff,
+    user_handle,
+    user_tags,
 )
 from handlers.profile import week_msgs_map
 
@@ -191,8 +202,7 @@ def msg_link(chat, msg_id: int) -> str:
 async def notify_owner_post(chat, user: types.User, tag_txt: str, posts: int, msg_id: int):
     link = msg_link(chat, msg_id)
     try:
-        await bot.send_message(
-            OWNER_ID,
+        await to_staff(
             f"📝 Пост засчитан: {mention(user.id, user.full_name)}{tag_txt}\n"
             f"Норма: {posts}/{POST_NORM}\nЧат: {esc(chat.title)}" + (f"\n{link}" if link else ""),
             disable_web_page_preview=True,
@@ -232,6 +242,37 @@ async def hashtag_post(m: types.Message):
             m.message_id,
         )
         return
+
+
+async def anketa_chat_post(m: types.Message):
+    """Беседа с типом «анкеты»: молча запоминает #хештег, автора и ссылку, и сообщает админам."""
+    u = m.from_user
+    text = m.text or m.caption or ""
+    if not u or u.is_bot or not text:
+        return
+    tags = [norm_tag(x) for x in POST_TAG_RE.findall(text)]
+    if not tags:
+        return
+    link = msg_link(m.chat, m.message_id)
+    saved = []
+    for tg in dict.fromkeys(tags):
+        o = tag_owner(tg)
+        uid = o[0] if o else u.id
+        un = (o[1] if o and o[1] else "") or user_handle(uid) or (f"@{u.username}" if u.username else "")
+        cur.execute(
+            "INSERT INTO anketa_posts(chat_id,message_id,tag,user_id,username,posted_by,link,created) "
+            "VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (chat_id,message_id,tag) DO NOTHING",
+            (m.chat.id, m.message_id, tg, uid, un, u.id, link, time.time()),
+        )
+        if cur.rowcount == 1:
+            saved.append((tg, uid, un))
+    conn.commit()
+    if saved:
+        lines = [f"#{esc(tag_disp(tg))} — {esc(un) or mention(uid, str(uid))}" for tg, uid, un in saved]
+        await to_staff(
+            f"📋 <b>Новая анкета в архиве</b>\n" + "\n".join(lines) + (f"\n{link}" if link else ""),
+            disable_web_page_preview=True,
+        )
 
 
 @router.message(Command("addpost", "пост", "добавить_пост"))
@@ -307,3 +348,116 @@ async def cmd_addpost(m: types.Message, cmd: CommandObject):
     posts = get_user(target, u.id)[7]
     await m.reply(f"📝 Пост засчитан. Теперь {posts}/{POST_NORM}.")
     await notify_owner_post(m.chat, u, " (+пост" + (" → в главную)" if target != cid else ")"), posts, mid)
+
+
+# ---------- Хештеги и Картотека ----------
+@router.message(Command("hashtags", "хештеги"))
+async def cmd_hashtags(m: types.Message, cmd: CommandObject = None):
+    if m.chat.type == "private" and m.from_user.id != OWNER_ID:
+        return
+    args = ((cmd.args if cmd else "") or "").strip()
+    if args and m.chat.type != "private":
+        tid, tname, _ = pick_target(m, args, True)
+        if tid == 0:
+            return await m.reply(UNKNOWN_AT)
+        if tid:
+            tags = user_tags(tid)
+            return await m.reply(
+                f"🔖 Хештеги {mention(tid, tname)}: " + (" ".join("#" + esc(tag_disp(t)) for t in tags) or "нет.")
+            )
+    cur.execute("SELECT tag,user_id,COALESCE(username,'') FROM hashtags ORDER BY tag")
+    rows = cur.fetchall()
+    if not rows:
+        return await m.reply("🔖 Хештегов пока нет.")
+    lines = [f"• #{esc(tag_disp(tg))} — {esc(un) or mention(uid, str(uid))}" for tg, uid, un in rows]
+    await reply_lines(m, f"🔖 <b>Хештеги ({len(rows)}):</b>", lines)
+
+
+@router.message(Command("hashtag", "хештег"))
+async def cmd_hashtag(m: types.Message, cmd: CommandObject = None):
+    if m.chat.type == "private":
+        return
+    if not await is_admin(m.chat.id, m.from_user.id):
+        return await m.reply("Только админ.")
+    args = ((cmd.args if cmd else "") or "").strip()
+    if not args:
+        return await m.reply("🔖 «хештег #тег @ник» — привязать. «хештег убрать #тег» — отвязать. «хештеги» — список.")
+    low = args.lower()
+    if low.startswith(("убрать", "удалить", "снять")):
+        tg = norm_tag(args.split(None, 1)[1] if " " in args else "")
+        if not tg:
+            return await m.reply("Укажи хештег: «хештег убрать #тег».")
+        cur.execute("DELETE FROM hashtags WHERE tag=%s", (tg,))
+        conn.commit()
+        return await m.reply(f"🔖 Хештег #{esc(tg)} удалён." if cur.rowcount else "🔖 Такого хештега нет.")
+    mm = POST_TAG_RE.search(args)
+    if not mm:
+        return await m.reply("Укажи хештег с #: «хештег #Иван @ник».")
+    tg = norm_tag(mm.group(1))
+    rest = (args[: mm.start()] + " " + args[mm.end() :]).strip()
+    r = await resolve(m, rest)
+    if not r:
+        return
+    uid, name, _ = r
+    if not bind_tag(tg, uid, user_handle(uid)):
+        return await m.reply(f"🪽 Хештег #{esc(tg)} уже занят другим игроком.")
+    await m.reply(f"🔖 Хештег #{esc(tag_disp(tg))} закреплён за {mention(uid, name)}.")
+
+
+def _kartoteka_page(rows, i: int):
+    n = len(rows)
+    i %= n
+    _, tag, uid, un, link, created = rows[i]
+    text = (
+        f"📂 <b>Картотека анкет</b> · {i + 1}/{n}\n\n"
+        f"🔖 <b>#{esc(tag_disp(tag))}</b>\n"
+        f"👤 {esc(un) or mention(uid, str(uid))}\n"
+        f"📅 {fmt_ts(created)}"
+        + (f"\n🔗 <a href='{esc(link)}'>Открыть анкету</a>" if link else "")
+    )
+    kb = InlineKeyboardBuilder()
+    if n > 1:
+        kb.row(
+            types.InlineKeyboardButton(text="◀", callback_data=f"kt_{(i - 1) % n}"),
+            types.InlineKeyboardButton(text=f"{i + 1}/{n}", callback_data="noop"),
+            types.InlineKeyboardButton(text="▶", callback_data=f"kt_{(i + 1) % n}"),
+        )
+    return text, kb.as_markup() if n > 1 else None
+
+
+@router.message(Command("kartoteka", "картотека", "архив", "архив_анкет"))
+async def cmd_kartoteka(m: types.Message, cmd: CommandObject = None):
+    if m.chat.type != "private" and not await is_admin(m.chat.id, m.from_user.id):
+        return
+    if m.chat.type == "private" and m.from_user.id != OWNER_ID:
+        return
+    cur.execute("SELECT id,tag,user_id,username,link,created FROM anketa_posts ORDER BY id DESC")
+    rows = cur.fetchall()
+    if not rows:
+        return await m.reply("📂 В картотеке пока пусто.")
+    q = ((cmd.args if cmd else "") or "").strip()
+    idx = 0
+    if q:
+        ql = norm_tag(q)
+        for k, r in enumerate(rows):
+            if r[1] == ql or ql in (r[3] or "").lower():
+                idx = k
+                break
+    text, kb = _kartoteka_page(rows, idx)
+    await m.reply(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data.regexp(r"^kt_\d+$"))
+async def kartoteka_cb(c: types.CallbackQuery):
+    if c.message.chat.type != "private" and not await is_admin(c.message.chat.id, c.from_user.id):
+        return await c.answer("Только админы.", show_alert=True)
+    cur.execute("SELECT id,tag,user_id,username,link,created FROM anketa_posts ORDER BY id DESC")
+    rows = cur.fetchall()
+    if not rows:
+        return await c.answer("Картотека пуста.", show_alert=True)
+    await c.answer()
+    text, kb = _kartoteka_page(rows, int(c.data[3:]))
+    try:
+        await c.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
+    except Exception:
+        pass

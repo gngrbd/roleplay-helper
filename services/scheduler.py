@@ -116,6 +116,14 @@ async def loans_check_job():
         print(f"loans_check: {e}")
 
 
+async def book_check_job():
+    try:
+        from handlers.join import book_check
+        await book_check()
+    except Exception as e:
+        print(f"book_check: {e}")
+
+
 def start_scheduler() -> AsyncIOScheduler:
     sched = AsyncIOScheduler(timezone=MSK)
     sched.add_job(hourly_check, "interval", hours=1)
@@ -123,5 +131,6 @@ def start_scheduler() -> AsyncIOScheduler:
     sched.add_job(monday_close, "cron", day_of_week="mon", hour=0, minute=0)
     sched.add_job(remind_check, "interval", minutes=1)
     sched.add_job(loans_check_job, "interval", hours=1)
+    sched.add_job(book_check_job, "interval", hours=1)
     sched.start()
     return sched

@@ -101,7 +101,7 @@ def init_db():
         "CREATE TABLE IF NOT EXISTS jokes (id SERIAL PRIMARY KEY, text TEXT)",
         "CREATE TABLE IF NOT EXISTS quotes_lib (id SERIAL PRIMARY KEY, text TEXT)",
         "CREATE TABLE IF NOT EXISTS reminders (id SERIAL PRIMARY KEY, chat_id BIGINT, user_id BIGINT, text TEXT, due DOUBLE PRECISION, done INTEGER DEFAULT 0)",
-        "CREATE TABLE IF NOT EXISTS grid (chat_id BIGINT PRIMARY KEY)",
+        "CREATE TABLE IF NOT EXISTS grid (chat_id BIGINT PRIMARY KEY, role TEXT DEFAULT '')",
         "CREATE TABLE IF NOT EXISTS rp_sorols (chat_id BIGINT, user_a BIGINT, user_b BIGINT, created DOUBLE PRECISION, PRIMARY KEY (chat_id, user_a, user_b))",
         "CREATE TABLE IF NOT EXISTS rp_marriages (chat_id BIGINT, user_a BIGINT, user_b BIGINT, created DOUBLE PRECISION, PRIMARY KEY (chat_id, user_a, user_b))",
         "CREATE TABLE IF NOT EXISTS deferrals (id SERIAL PRIMARY KEY, chat_id BIGINT, user_id BIGINT, reason TEXT, status TEXT DEFAULT 'pending', requested DOUBLE PRECISION, decided_by BIGINT DEFAULT 0, days INTEGER DEFAULT 0)",
@@ -114,15 +114,50 @@ def init_db():
         "CREATE TABLE IF NOT EXISTS loans (id SERIAL PRIMARY KEY, chat_id BIGINT, user_id BIGINT, principal INTEGER, debt INTEGER, taken DOUBLE PRECISION, due DOUBLE PRECISION, last_penalty DOUBLE PRECISION DEFAULT 0, status TEXT DEFAULT 'active')",
         "CREATE TABLE IF NOT EXISTS bonds (chat_id BIGINT, user_a BIGINT, user_b BIGINT, points INTEGER DEFAULT 0, day TEXT DEFAULT '', day_gain INTEGER DEFAULT 0, PRIMARY KEY (chat_id, user_a, user_b))",
         "CREATE TABLE IF NOT EXISTS anketas (id SERIAL PRIMARY KEY, chat_id BIGINT, user_id BIGINT, fio TEXT, age TEXT, charac TEXT, role TEXT, bio TEXT, head TEXT, design TEXT DEFAULT '', hashtag TEXT, username TEXT, photos TEXT DEFAULT '[]', status TEXT DEFAULT 'pending', url TEXT DEFAULT '', created DOUBLE PRECISION)",
-        "CREATE TABLE IF NOT EXISTS hashtags (chat_id BIGINT, tag TEXT, user_id BIGINT, anketa_id INTEGER, PRIMARY KEY (chat_id, tag))",
+        "CREATE TABLE IF NOT EXISTS hashtags (chat_id BIGINT, tag TEXT, user_id BIGINT, anketa_id INTEGER, username TEXT DEFAULT '', PRIMARY KEY (chat_id, tag))",
         "CREATE TABLE IF NOT EXISTS counted_posts (chat_id BIGINT, message_id BIGINT, PRIMARY KEY (chat_id, message_id))",
         "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)",
         "CREATE TABLE IF NOT EXISTS banners (user_id BIGINT PRIMARY KEY, file_id TEXT)",
         "CREATE TABLE IF NOT EXISTS bunker_stats (user_id BIGINT PRIMARY KEY, games INTEGER DEFAULT 0, wins INTEGER DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS game_stats (user_id BIGINT, game TEXT, games INTEGER DEFAULT 0, wins INTEGER DEFAULT 0, PRIMARY KEY (user_id, game))",
-        # Мягкое обновление уже существующей базы в Neon (добавит колонки из 8-й версии, если их ещё нет)
+        # Новые таблицы обновления
+        """CREATE TABLE IF NOT EXISTS sorol_search (
+            id SERIAL PRIMARY KEY, chat_id BIGINT DEFAULT 0, user_id BIGINT,
+            tg_name TEXT, username TEXT DEFAULT '', own_role TEXT DEFAULT '',
+            want_role TEXT, age_gender TEXT, post_size TEXT, criteria TEXT,
+            status TEXT DEFAULT 'active', created DOUBLE PRECISION,
+            closed_by BIGINT DEFAULT 0, closed_at DOUBLE PRECISION DEFAULT 0
+        )""",
+        """CREATE TABLE IF NOT EXISTS anketa_posts (
+            id SERIAL PRIMARY KEY, chat_id BIGINT, message_id BIGINT, tag TEXT,
+            user_id BIGINT DEFAULT 0, username TEXT DEFAULT '', posted_by BIGINT DEFAULT 0,
+            link TEXT DEFAULT '', created DOUBLE PRECISION,
+            UNIQUE(chat_id, message_id, tag)
+        )""",
+        """CREATE TABLE IF NOT EXISTS rest_requests (
+            id SERIAL PRIMARY KEY, chat_id BIGINT, user_id BIGINT, role TEXT,
+            days INTEGER, reason TEXT, status TEXT DEFAULT 'pending',
+            requested DOUBLE PRECISION, decided_by BIGINT DEFAULT 0
+        )""",
+        """CREATE TABLE IF NOT EXISTS join_roles (
+            id SERIAL PRIMARY KEY, game TEXT, name TEXT, user_id BIGINT,
+            tg_name TEXT, username TEXT, status TEXT DEFAULT 'pending',
+            tag TEXT DEFAULT '', created DOUBLE PRECISION, decided_by BIGINT DEFAULT 0,
+            kind TEXT DEFAULT 'join', expires DOUBLE PRECISION DEFAULT 0,
+            custom INTEGER DEFAULT 0, sorol_id INTEGER DEFAULT 0
+        )""",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_join_role2 ON join_roles(game, name) WHERE status IN ('pending','taken','booked')",
+        "CREATE TABLE IF NOT EXISTS bot_users (user_id BIGINT PRIMARY KEY, first DOUBLE PRECISION)",
+        # Мягкие миграции для уже существующей базы в Neon
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS inact_ping DOUBLE PRECISION DEFAULT 0",
         "ALTER TABLE anketas ADD COLUMN IF NOT EXISTS design TEXT DEFAULT ''",
+        "ALTER TABLE grid ADD COLUMN IF NOT EXISTS role TEXT DEFAULT ''",
+        "ALTER TABLE hashtags ADD COLUMN IF NOT EXISTS username TEXT DEFAULT ''",
+        # Переводим старые хештеги в общие (chat_id = 0)
+        "INSERT INTO hashtags(chat_id, tag, user_id, anketa_id, username) "
+        "SELECT 0, tag, user_id, anketa_id, COALESCE(username, '') FROM hashtags WHERE chat_id != 0 "
+        "ON CONFLICT (chat_id, tag) DO NOTHING",
+        "DELETE FROM hashtags WHERE chat_id != 0",
     ]
     for sql in schema:
         cur.execute(sql)

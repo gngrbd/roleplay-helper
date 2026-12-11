@@ -21,6 +21,14 @@ from core.db import conn, cur
 # ---------- Общие константы и состояния ----------
 BOT_USERNAME = ""
 GRID: set[int] = set()
+GRID_ROLES: dict[int, str] = {}
+ROLE_LABEL = {
+    "rp": "🎭 ролевая",
+    "flood": "💬 флуд (главная)",
+    "admin": "🛡 админ-группа",
+    "anketa": "📋 анкеты",
+}
+
 WHISPERS: dict[str, tuple[int, int, str]] = {}
 last_call: dict[int, float] = {}
 LAST_MSG: dict[tuple[int, int], tuple[int, str]] = {}
@@ -58,8 +66,18 @@ def kv_set(k: str, v: str):
 
 def load_grid():
     GRID.clear()
-    cur.execute("SELECT chat_id FROM grid")
-    GRID.update(r[0] for r in cur.fetchall())
+    GRID_ROLES.clear()
+    cur.execute("SELECT chat_id, COALESCE(role, '') FROM grid")
+    for cid, role in cur.fetchall():
+        GRID.add(cid)
+        if role:
+            GRID_ROLES[cid] = role
+    mc = main_chat()
+    if mc and not GRID_ROLES.get(mc):
+        GRID.add(mc)
+        cur.execute("INSERT INTO grid(chat_id, role) VALUES(%s, 'flood') ON CONFLICT (chat_id) DO UPDATE SET role='flood'", (mc,))
+        conn.commit()
+        GRID_ROLES[mc] = "flood"
 
 
 def main_chat() -> int:
@@ -82,7 +100,17 @@ def set_main_chat(cid: int):
 
 def is_silent(cid: int) -> bool:
     mc = main_chat()
-    return bool(mc) and cid != mc and cid in GRID
+    if GRID_ROLES.get(cid) == "admin":
+        return False
+    return cid != mc and cid in GRID
+
+
+def admin_chats() -> list[int]:
+    return [c for c in sorted(GRID) if GRID_ROLES.get(c) == "admin"]
+
+
+def staff_targets() -> list[int]:
+    return admin_chats() or [OWNER_ID]
 
 
 # ---------- Объект бота ----------
@@ -101,6 +129,42 @@ class MutedBot(Bot):
 
 
 bot = MutedBot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+
+
+async def to_staff(text: str, reply_markup=None, **kw) -> int:
+    ok = 0
+    for t in staff_targets():
+        try:
+            await bot.send_message(t, text, reply_markup=reply_markup, **kw)
+            ok += 1
+        except Exception as e:
+            print(f"to_staff {t}: {e}")
+    if not ok and OWNER_ID not in staff_targets():
+        try:
+            await bot.send_message(OWNER_ID, text, reply_markup=reply_markup, **kw)
+            ok = 1
+        except Exception as e:
+            print(f"to_staff owner: {e}")
+    return ok
+
+
+async def staff_ok(c: types.CallbackQuery) -> bool:
+    return c.from_user.id == OWNER_ID or c.message.chat.id in staff_targets()
+
+
+async def dm_safe(uid: int, text: str, **kw) -> bool:
+    try:
+        await bot.send_message(uid, text, **kw)
+        return True
+    except Exception:
+        return False
+
+
+async def chat_title(cid: int) -> str:
+    try:
+        return (await bot.get_chat(cid)).title or str(cid)
+    except Exception:
+        return str(cid)
 
 
 # ---------- Форматирование текста и эмодзи ----------
@@ -200,8 +264,71 @@ def sec(title: str, *rows: str) -> str:
     return f"{title}\n<blockquote>{body}</blockquote>" if body else ""
 
 
+# ---------- Глобальные хештеги ----------
 def norm_tag(s: str) -> str:
     return (s or "").strip().lower().lstrip("#").strip()
+
+
+def tag_owner(tag: str):
+    cur.execute("SELECT user_id,COALESCE(username,'') FROM hashtags WHERE tag=%s", (norm_tag(tag),))
+    return cur.fetchone()
+
+
+def user_handle(uid: int, fallback: str = "") -> str:
+    cur.execute(
+        "SELECT username FROM users WHERE user_id=%s AND COALESCE(username,'')!='' "
+        "ORDER BY COALESCE(last_active,0) DESC LIMIT 1",
+        (uid,),
+    )
+    r = cur.fetchone()
+    return f"@{r[0]}" if r else (fallback or "")
+
+
+def fix_handle(un: str) -> str:
+    un = (un or "").strip()
+    return "@" + un if re.fullmatch(r"[A-Za-z0-9_]{4,32}", un) else un
+
+
+def bind_tag(tag: str, uid: int, username: str = "", anketa_id: int = 0) -> bool:
+    tg = norm_tag(tag)
+    o = tag_owner(tg)
+    if not tg or (o and o[0] != uid):
+        return False
+    un = fix_handle(username)
+    if un in ("", "-", "нет"):
+        un = (o[1] if o and o[1] else "") or user_handle(uid)
+    cur.execute(
+        "INSERT INTO hashtags(chat_id,tag,user_id,anketa_id,username) VALUES(0,%s,%s,%s,%s) "
+        "ON CONFLICT(chat_id,tag) DO UPDATE SET user_id=EXCLUDED.user_id, username=EXCLUDED.username, "
+        "anketa_id=CASE WHEN EXCLUDED.anketa_id>0 THEN EXCLUDED.anketa_id ELSE hashtags.anketa_id END",
+        (tg, uid, anketa_id, un),
+    )
+    conn.commit()
+    return True
+
+
+def user_tags(uid: int) -> list[str]:
+    cur.execute("SELECT tag FROM join_roles WHERE user_id=%s AND status='taken' AND tag!=''", (uid,))
+    out = [r[0] for r in cur.fetchall()]
+    seen = {norm_tag(t) for t in out}
+    cur.execute("SELECT DISTINCT tag FROM hashtags WHERE user_id=%s", (uid,))
+    for (t,) in cur.fetchall():
+        if t and t not in seen:
+            out.append(t)
+            seen.add(t)
+    return out
+
+
+def tag_disp(tag: str) -> str:
+    cur.execute("SELECT tag FROM join_roles WHERE status='taken' AND tag!=''")
+    for (t,) in cur.fetchall():
+        if norm_tag(t) == norm_tag(tag):
+            return t
+    return tag
+
+
+def tags_line(uid: int) -> str:
+    return " ".join("#" + esc(tag_disp(t)) for t in user_tags(uid)[:5])
 
 
 # ---------- Время и длительности ----------
@@ -586,7 +713,6 @@ async def ping_admins(chat_id: int, text: str, exclude=()):
 
 
 async def summon(chat_id: int, text: str, exclude=()):
-    """Созыв всех активных участников чата скрытыми упоминаниями (пачками по 30)."""
     cur.execute("SELECT user_id FROM users WHERE chat_id=%s AND left_chat=0", (chat_id,))
     ids = sorted({r[0] for r in cur.fetchall()} - {bot.id} - set(exclude))
     hidden = lambda b: "".join(f'<a href="tg://user?id={i}">\u200b</a>' for i in b)

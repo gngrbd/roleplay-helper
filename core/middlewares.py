@@ -1,7 +1,9 @@
 import re
+import time
 from aiogram import BaseMiddleware
 
-from core.utils import ensure_user, is_silent, remember_msg
+from core.db import conn, cur
+from core.utils import GRID_ROLES, ensure_user, is_silent, remember_msg, today_str
 
 LOGOS_RE = re.compile(r"^\s*(?:(?:логос|лог)(?![а-яёa-z0-9_])[\s,:;]*|!\s*)(\S*)\s*(.*)$", re.I | re.S)
 
@@ -12,7 +14,7 @@ KNOWN_CMDS = set("""сорол заявка рест_заявка жалоба �
 баланс логсы дейли перевод передать казино слоты монетка рулетка кости работа работать достижения наградить
 игра мафия мафия_статы мафия_роли бункер крокодил викторина статья моя_статья факт цитата цитируй гороскоп погода анекдот кто напомни помощь калл
 няшка кьют секси отсрочка взять_отсрочку чистка пост добавить_пост закрыть тег стата магазин купить кредит банкротство устроиться уволиться отношения шкала анкеты баннер био хелп команды список_команд виселица неактив неактивы
-профессии разорвать_сорольство смена список_анкет главная основная главная_беседа игротоп гтоп топигр""".split())
+профессии роль_беседы вернуть вернуть_роль разорвать_сорольство смена список_анкет главная основная главная_беседа игротоп гтоп топигр хештег хештеги поиск_сорола ищут_сорола картотека архив архив_анкет""".split())
 
 PLUS_RE = re.compile(r"^\s*([+\-−–])\s*(тег|ник|титул|пост|анкета|рпд)(?![а-яёa-z0-9_])\s*(.*)$", re.I | re.S)
 PLUS_SUB = {("+", "рпд"): "создать", ("-", "рпд"): "удалить"}
@@ -35,9 +37,14 @@ NP_RULES = {
     "город": r"\S",
     "игра": r"(?:$|мафи|бункер|крокодил|викторин)",
     "пост": r"(?:$|[+\-−–]?\d|@\w)",
+    "хештег": r"(?:$|#|@|\d{6,}|убрать|удалить|снять)",
+    "хештеги": "lone|tgt",
     "список": r"(?:$|анкет)",
+    "картотека": r"(?:$|#|@|\d)",
+    "архив": r"(?:$|#|@|\d)",
     "помощь": "lone",
     "команды": "lone",
+    "вернуть": "lone",
 }
 NP_TOKEN = re.compile(r"^\s*([a-zа-яё_]+)(?![a-zа-яё0-9_])[ \t]*(.*)$", re.I | re.S)
 
@@ -45,6 +52,11 @@ BAN_ONLY = {
     "бан", "ban", "разбан", "unban",
     "глобан", "globalban", "глоразбан", "globalunban",
     "пост", "addpost", "добавить_пост",
+}
+
+COUNT_TYPES = {
+    "text", "photo", "video", "animation", "sticker", "voice", "video_note",
+    "audio", "document", "poll", "dice", "contact", "location", "venue", "game",
 }
 
 
@@ -165,7 +177,7 @@ class LogosPrefix(BaseMiddleware):
 
 
 class SilentGrid(BaseMiddleware):
-    """Неглавная беседа сетки: бот молчит и реагирует только на баны и посты с хештегами."""
+    """Неглавная беседа сетки: бот молчит и реагирует только на баны, посты с хештегами и анкеты."""
 
     async def __call__(self, handler, event, data):
         if event.chat.type != "private" and is_silent(event.chat.id):
@@ -185,7 +197,40 @@ class SilentGrid(BaseMiddleware):
                         await hashtag_post(event)
                     except Exception as e:
                         print(f"hashtag_post: {e}")
+                    if GRID_ROLES.get(event.chat.id) == "anketa":
+                        try:
+                            from handlers.cleanup import anketa_chat_post
+                            await anketa_chat_post(event)
+                        except Exception as e:
+                            print(f"anketa_chat_post: {e}")
                 return
+        return await handler(event, data)
+
+
+class MsgCounter(BaseMiddleware):
+    """Засчитывает любые сообщения (текст, стикеры, гифки, голосовые, кружки, фото, команды) в норму."""
+
+    async def __call__(self, handler, event, data):
+        try:
+            u = event.from_user
+            if (
+                event.chat.type in ("group", "supergroup")
+                and u
+                and not u.is_bot
+                and u.id not in (777000, 1087968824)
+                and getattr(event.content_type, "value", event.content_type) in COUNT_TYPES
+                and not is_silent(event.chat.id)
+            ):
+                ensure_user(event.chat.id, u)
+                cur.execute("UPDATE users SET last_active=%s WHERE chat_id=%s AND user_id=%s", (time.time(), event.chat.id, u.id))
+                cur.execute(
+                    "INSERT INTO msg_stats(chat_id,user_id,day,cnt) VALUES(%s,%s,%s,1) "
+                    "ON CONFLICT(chat_id,user_id,day) DO UPDATE SET cnt=msg_stats.cnt+1",
+                    (event.chat.id, u.id, today_str()),
+                )
+                conn.commit()
+        except Exception as e:
+            print(f"MsgCounter: {e}")
         return await handler(event, data)
 
 

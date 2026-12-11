@@ -46,6 +46,7 @@ from core.utils import (
     sec,
     set_field,
     tag_of,
+    tags_line,
     tg_set_tag,
     today_str,
     vis_len,
@@ -169,6 +170,9 @@ async def profile(m: types.Message, cmd: CommandObject = None):
     ]
     if meta:
         L.append("  ·  ".join(meta))
+    ht = tags_line(tid)
+    if ht:
+        L.append(f"🔖 {ht}")
     if u[12]:
         L.append(f"<i>«{esc(u[12])}»</i>")
 
@@ -397,7 +401,7 @@ def top_block(cid: int, title: str, rows, unit: str, subtitle: str = "", me=None
 
 
 def _extra(tag: str, rest: float, now: float) -> str:
-    return (f" «{esc(tag)}»" if tag else "") + (" 🛌" if rest > now else "")
+    return (f" «{esc(tag)}»" if tag else "") + (" 🛌 в ресте" if rest > now else "")
 
 
 def _my_place(rows_all, uid: int):

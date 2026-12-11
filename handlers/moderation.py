@@ -20,12 +20,16 @@ from config import (
 from core.db import conn, cur
 from core.utils import (
     GRID,
+    GRID_ROLES,
     NO_RIGHTS,
+    ROLE_LABEL,
     UNKNOWN_AT,
     admin_ids,
     bot,
+    chat_title,
     clip,
     days_word,
+    dm_safe,
     ensure_user,
     esc,
     fmt_dur,
@@ -44,9 +48,27 @@ from core.utils import (
     resolve,
     set_field,
     set_main_chat,
+    staff_ok,
+    staff_targets,
 )
 
 router = Router()
+
+ROLE_WORDS = {
+    "рп": "rp", "ролевая": "rp", "ролевой": "rp", "rp": "rp",
+    "флуд": "flood", "флудилка": "flood", "flood": "flood",
+    "анкеты": "anketa", "анкета": "anketa", "anketa": "anketa", "anketas": "anketa",
+    "админ": "admin", "админка": "admin", "админы": "admin", "админ-группа": "admin", "админгруппа": "admin", "admin": "admin",
+    "сброс": "", "снять": "", "none": "",
+}
+
+ROLE_HELP = (
+    "🎭 <b>ролевая</b>: бот молчит, но читает «#» посты\n"
+    "💬 <b>флуд</b>: это главная беседа, только тут бот говорит\n"
+    "🛡 <b>админ-группа</b>: бот говорит, сюда приходят заявки на вступление\n"
+    "📋 <b>анкеты</b>: бот молчит, но запоминает анкеты: #хештег, чья она и где лежит, и сообщает админам\n"
+    "▫️ <b>без типа</b>: бот молчит, только глобан"
+)
 
 
 # ---------- Админы бота ----------
@@ -541,10 +563,13 @@ async def deferral_cb(c: types.CallbackQuery):
     did = int(did)
     cur.execute("SELECT chat_id,user_id,status,days FROM deferrals WHERE id=%s", (did,))
     r = cur.fetchone()
-    if not r or r[0] != c.message.chat.id:
+    if not r:
         return await c.answer("Заявки нет.", show_alert=True)
     cid, uid, status, days = r
-    if not await is_admin(cid, c.from_user.id):
+    via_staff = c.message.chat.id != cid
+    if via_staff and c.message.chat.id not in staff_targets():
+        return await c.answer("Заявки нет.", show_alert=True)
+    if not (await staff_ok(c) if via_staff else await is_admin(cid, c.from_user.id)):
         return await c.answer("Решают только модеры.", show_alert=True)
     if c.from_user.id == uid and c.from_user.id != OWNER_ID:
         return await c.answer("Свою заявку не решают.", show_alert=True)
@@ -569,26 +594,64 @@ async def deferral_cb(c: types.CallbackQuery):
             f"🐰 {name_of(cid, uid)} получает отсрочку анкеты на {days_word(days)} "
             f"(до {fmt_ts(new_deadline)}). Выдал: {who}."
         )
+        if via_staff:
+            await dm_safe(uid, f"🐰 Тебе дали отсрочку анкеты на {days_word(days)} (до {fmt_ts(new_deadline)}). Успей сдать.")
     else:
         cur.execute("UPDATE deferrals SET status='rejected',decided_by=%s WHERE id=%s", (c.from_user.id, did))
         conn.commit()
         await c.message.edit_text(f"🪽 {name_of(cid, uid)}, в отсрочке отказано. Решил: {who}. Сдавай анкету.")
+        if via_staff:
+            await dm_safe(uid, "🪽 В отсрочке анкеты отказано. Сдавай анкету.")
     await c.answer()
 
 
-# ---------- Сетка / главная беседа / глобан ----------
-async def chat_title(cid: int) -> str:
-    try:
-        return (await bot.get_chat(cid)).title or str(cid)
-    except Exception:
-        return str(cid)
+# ---------- Сетка / главная беседа / тип беседы / глобан ----------
+def set_chat_role(cid: int, role: str):
+    GRID.add(cid)
+    cur.execute("INSERT INTO grid(chat_id) VALUES(%s) ON CONFLICT DO NOTHING", (cid,))
+    old = main_chat()
+    if role == "flood":
+        if old and old != cid:
+            cur.execute("UPDATE grid SET role='' WHERE chat_id=%s AND role='flood'", (old,))
+            GRID_ROLES.pop(old, None)
+        set_main_chat(cid)
+    elif old == cid:
+        set_main_chat(0)
+    cur.execute("UPDATE grid SET role=%s WHERE chat_id=%s", (role or "", cid))
+    conn.commit()
+    if role:
+        GRID_ROLES[cid] = role
+    else:
+        GRID_ROLES.pop(cid, None)
+
+
+def role_kb(cid: int):
+    kb = InlineKeyboardBuilder()
+    for r, t in ROLE_LABEL.items():
+        kb.button(text=("✅ " if GRID_ROLES.get(cid) == r else "") + t, callback_data=f"gr_{cid}_{r}")
+    kb.button(text="🚫 Без типа", callback_data=f"gr_{cid}_none")
+    kb.adjust(1)
+    return kb.as_markup()
 
 
 @router.message(Command("grid", "сетка"))
 async def cmd_grid(m: types.Message, cmd: CommandObject):
     if m.from_user.id != OWNER_ID:
         return
-    ids = [x for x in (cmd.args or "").split() if x.lstrip("-").isdigit()]
+    words = (cmd.args or "").split()
+    if words and words[0].lower() in ("убрать", "удалить", "del", "remove"):
+        ids = [x for x in words[1:] if x.lstrip("-").isdigit()] or ([str(m.chat.id)] if m.chat.type != "private" else [])
+        if not ids:
+            return await m.reply("Укажи ID: «сетка убрать -100123» (ID видны в «/сетка» в личке).")
+        for x in ids:
+            GRID.discard(int(x))
+            GRID_ROLES.pop(int(x), None)
+            cur.execute("DELETE FROM grid WHERE chat_id=%s", (int(x),))
+            if main_chat() == int(x):
+                set_main_chat(0)
+        conn.commit()
+        return await m.reply(f"🦇 Убрал из сетки: {', '.join(ids)}. Теперь там бот говорит как обычно.")
+    ids = [x for x in words if x.lstrip("-").isdigit()]
     if not ids and m.chat.type != "private":
         ids = [str(m.chat.id)]
     for x in ids:
@@ -596,9 +659,14 @@ async def cmd_grid(m: types.Message, cmd: CommandObject):
         cur.execute("INSERT INTO grid(chat_id) VALUES(%s) ON CONFLICT DO NOTHING", (int(x),))
     conn.commit()
     mc = main_chat()
-    lines = [f"{'⭐' if c == mc else '▫️'} {esc(await chat_title(c))} <code>{c}</code>" for c in sorted(GRID)]
+    lines = [
+        f"{'⭐' if c == mc else '▫️'} {esc(await chat_title(c))} <code>{c}</code> · {ROLE_LABEL.get(GRID_ROLES.get(c), 'тип не задан')}"
+        for c in sorted(GRID)
+    ]
     await m.reply(
-        f"🦇 <b>Сетка: {len(GRID)}</b>\n" + ("\n".join(lines) or "—") + "\n\n<i>Выбрать главную беседу: «главная»</i>"
+        f"🦇 <b>Сетка: {len(GRID)}</b>\n"
+        + ("\n".join(lines) or "—")
+        + "\n\n<i>Тип беседы (ролевая / флуд = главная / админ-группа / анкеты): «роль_беседы». Без типа бот молчит и только банит.</i>"
     )
 
 
@@ -608,21 +676,22 @@ async def cmd_main(m: types.Message, cmd: CommandObject = None):
         return
     a = ((cmd.args if cmd else "") or "").strip().lower()
     if a in ("сброс", "снять", "off", "0"):
-        set_main_chat(0)
-        return await m.reply("🦇 Главная беседа снята: все беседы сетки снова равны, бот говорит везде.")
+        old = main_chat()
+        if old:
+            set_chat_role(old, "")
+        else:
+            set_main_chat(0)
+        return await m.reply("🦇 Главная (флуд) снята: бот теперь молчит во всех беседах сетки, кроме админ-группы.")
     target = None
     if a in ("тут", "здесь", "эта", "эту", "here") and m.chat.type != "private":
         target = m.chat.id
     elif a.lstrip("-").isdigit():
         target = int(a)
     if target is not None:
-        GRID.add(target)
-        cur.execute("INSERT INTO grid(chat_id) VALUES(%s) ON CONFLICT DO NOTHING", (target,))
-        conn.commit()
-        set_main_chat(target)
+        set_chat_role(target, "flood")
         return await m.reply(
-            f"⭐ Главная беседа сетки: <b>{esc(await chat_title(target))}</b>\n"
-            f"Тут засчитываются «#» посты. В остальных беседах сетки ({max(0, len(GRID) - 1)}) бот молчит и умеет только банить."
+            f"⭐ Главная беседа (флуд): <b>{esc(await chat_title(target))}</b>\n"
+            f"Только тут бот говорит. В остальных беседах сетки ({max(0, len(GRID) - 1)}) он молчит и умеет только банить (в ролевой ещё читает «#»)."
         )
     chats = set(GRID)
     if m.chat.type != "private":
@@ -637,8 +706,8 @@ async def cmd_main(m: types.Message, cmd: CommandObject = None):
         kb.button(text="🚫 Снять главную", callback_data="gm_0")
     kb.adjust(1)
     await m.reply(
-        "⭐ <b>Главная беседа сетки</b>\nВ ней засчитываются «#» посты. "
-        "В остальных беседах сетки бот молчит и умеет только банить.\nВыбери:",
+        "⭐ <b>Главная беседа сетки = флуд</b>\nТолько в ней бот говорит. "
+        "В остальных беседах сетки он молчит и умеет только банить.\nВыбери:",
         reply_markup=kb.as_markup(),
     )
 
@@ -649,20 +718,77 @@ async def main_cb(c: types.CallbackQuery):
         return await c.answer("Это решает создатель.", show_alert=True)
     cid = int(c.data[3:])
     if cid:
-        GRID.add(cid)
-        cur.execute("INSERT INTO grid(chat_id) VALUES(%s) ON CONFLICT DO NOTHING", (cid,))
-        conn.commit()
-    set_main_chat(cid)
+        set_chat_role(cid, "flood")
+    else:
+        old = main_chat()
+        if old:
+            set_chat_role(old, "")
     txt = (
-        f"⭐ Главная беседа сетки: <b>{esc(await chat_title(cid))}</b>\nВ остальных беседах бот молчит и умеет только банить."
+        f"⭐ Главная беседа (флуд): <b>{esc(await chat_title(cid))}</b>\nТолько тут бот говорит."
         if cid
-        else "🦇 Главная беседа снята: бот говорит везде."
+        else "🦇 Главная (флуд) снята: бот молчит во всех беседах сетки, кроме админ-группы."
     )
     try:
         await c.message.edit_text(txt)
     except Exception:
         pass
     await c.answer("Готово")
+
+
+@router.message(Command("chatrole", "роль_беседы", "тип_беседы"))
+async def cmd_chatrole(m: types.Message, cmd: CommandObject = None):
+    if not m.from_user or m.from_user.id != OWNER_ID:
+        return
+    a = ((cmd.args if cmd else "") or "").strip().lower().split()
+    if m.chat.type != "private":
+        cid = m.chat.id
+        if a and a[0] in ROLE_WORDS:
+            set_chat_role(cid, ROLE_WORDS[a[0]])
+            return await m.reply(f"🦇 Тип беседы: {ROLE_LABEL.get(GRID_ROLES.get(cid), 'не задан')}.")
+        return await m.reply(f"🦇 <b>Тип этой беседы</b>\n\n{ROLE_HELP}", reply_markup=role_kb(cid))
+    if len(a) == 2 and a[0].lstrip("-").isdigit() and a[1] in ROLE_WORDS:
+        set_chat_role(int(a[0]), ROLE_WORDS[a[1]])
+        return await m.reply(f"🦇 {esc(await chat_title(int(a[0])))}: {ROLE_LABEL.get(GRID_ROLES.get(int(a[0])), 'тип не задан')}.")
+    if not GRID:
+        return await m.reply("🦇 Сетка пуста. Напиши «роль_беседы» прямо в нужной беседе или добавь её: «сетка».")
+    kb = InlineKeyboardBuilder()
+    for c in sorted(GRID):
+        kb.button(
+            text=f"{(await chat_title(c))[:30]} · {ROLE_LABEL.get(GRID_ROLES.get(c), 'тип не задан')}",
+            callback_data=f"gc_{c}",
+        )
+    kb.adjust(1)
+    await m.reply(f"🦇 <b>Какой беседе задать тип?</b>\n\n{ROLE_HELP}", reply_markup=kb.as_markup())
+
+
+@router.callback_query(F.data.regexp(r"^gc_-?\d+$"))
+async def chatrole_pick_cb(c: types.CallbackQuery):
+    if c.from_user.id != OWNER_ID:
+        return await c.answer("Это решает создатель.", show_alert=True)
+    cid = int(c.data[3:])
+    await c.answer()
+    try:
+        await c.message.edit_text(
+            f"🦇 <b>{esc(await chat_title(cid))}</b>: какой тип?\n\n{ROLE_HELP}", reply_markup=role_kb(cid)
+        )
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.regexp(r"^gr_-?\d+_(rp|flood|admin|anketa|none)$"))
+async def chatrole_set_cb(c: types.CallbackQuery):
+    if c.from_user.id != OWNER_ID:
+        return await c.answer("Это решает создатель.", show_alert=True)
+    _, cid, role = c.data.split("_", 2)
+    cid = int(cid)
+    set_chat_role(cid, "" if role == "none" else role)
+    await c.answer("Готово")
+    try:
+        await c.message.edit_text(
+            f"🦇 <b>{esc(await chat_title(cid))}</b>: {ROLE_LABEL.get(GRID_ROLES.get(cid), 'тип не задан')}"
+        )
+    except Exception:
+        pass
 
 
 @router.message(Command("globalban", "глобан"))

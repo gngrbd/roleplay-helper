@@ -3,10 +3,11 @@ from aiogram import Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from core.db import init_db
-from core.middlewares import CmdAlias, LogosPrefix, SilentGrid
+from core.middlewares import CmdAlias, LogosPrefix, MsgCounter, SilentGrid
 import core.utils as utils
 from core.utils import bot, load_grid
 
+from handlers.join import router as join_router
 from handlers.forms import router as forms_router
 from handlers.profile import router as profile_router
 from handlers.moderation import router as moderation_router
@@ -28,9 +29,11 @@ def build_dispatcher() -> Dispatcher:
     # Middleware: порядок важен!
     dp.message.outer_middleware(LogosPrefix())
     dp.message.outer_middleware(SilentGrid())
+    dp.message.outer_middleware(MsgCounter())
     dp.message.middleware(CmdAlias())
 
     # Роутеры команд (tracking_router ВСЕГДА должен быть последним!)
+    dp.include_router(join_router)
     dp.include_router(forms_router)
     dp.include_router(profile_router)
     dp.include_router(moderation_router)

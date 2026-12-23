@@ -37,6 +37,11 @@ def build_dispatcher() -> Dispatcher:
     dp.message.outer_middleware(MsgCounter())
     dp.message.middleware(CmdAlias())
 
+    @dp.message(Command("cancel", "отмена"))
+    async def global_cancel(m: types.Message, state: FSMContext):
+        await state.clear()
+        await m.answer("🦇 Отменено.")
+
     # Роутеры команд (tracking_router ВСЕГДА должен быть последним!)
     dp.include_router(join_router)
     dp.include_router(forms_router)

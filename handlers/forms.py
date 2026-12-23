@@ -907,6 +907,13 @@ async def ready_anketa_cb(c: types.CallbackQuery):
     who = mention(c.from_user.id, c.from_user.full_name)
     if ans == "y":
         cur.execute("UPDATE users SET anketa_done=1 WHERE chat_id=%s AND user_id=%s", (cid, uid))
+        tags = user_tags(uid)
+        tg = tags[0] if tags else f"id{uid}"
+        cur.execute(
+            "INSERT INTO anketa_posts(chat_id,message_id,tag,user_id,username,posted_by,link,created) "
+            "VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (chat_id,message_id,tag) DO NOTHING",
+            (cid, c.message.message_id, tg, uid, user_handle(uid), c.from_user.id, "", time.time()),
+        )
         conn.commit()
         await dm_safe(uid, "✅ Твою анкету засчитали.")
         verdict = "✅ Засчитал"
@@ -973,6 +980,11 @@ async def anketa_cb(c: types.CallbackQuery):
         (nick_val, cid, uid),
     )
     taken = not bind_tag(tag, uid, uname, aid)
+    cur.execute(
+        "INSERT INTO anketa_posts(chat_id,message_id,tag,user_id,username,posted_by,link,created) "
+        "VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (chat_id,message_id,tag) DO NOTHING",
+        (cid, aid, tag, uid, uname or user_handle(uid), c.from_user.id, url, time.time()),
+    )
     conn.commit()
     note = (
         (f"\n⚠️ {failed} фото не загрузилось в Telegraph (они у тебя выше в этом чате)." if failed else "")

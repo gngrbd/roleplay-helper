@@ -116,13 +116,16 @@ async def banner_caption(m: types.Message):
 
 
 @router.message(Command("profile", "профиль", "info", "инфо", "кто_ты"))
-@router.message(F.text.lower().startswith(("логос кто я", "лог кто я", "кто я")))
+@router.message(F.text.lower().startswith(("логос кто я", "лог кто я", "кто я", "логос кто ты", "лог кто ты", "кто ты")))
 async def profile(m: types.Message, cmd: CommandObject = None):
     if m.chat.type == "private":
         return
     cid = m.chat.id
-    args = (cmd.args if cmd else "") or ""
-    rt = m.reply_to_message
+    if cmd is not None:
+        args = cmd.args or ""
+    else:
+        import re
+        args = re.sub(r"(?i)^\s*(?:(?:логос|лог)\s+)?кто\s+(?:я|ты)\s*", "", m.text or "")
     if rt and rt.from_user and rt.from_user.is_bot and not args.strip():
         return await m.reply("Я не веду досье на ботов.")
     tid, _, _ = pick_target(m, args, True)

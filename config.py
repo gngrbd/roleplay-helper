@@ -13,10 +13,10 @@ if not DATABASE_URL:
 OWNER_ID = int(os.getenv("OWNER_ID", "8835780872"))
 
 # Анкеты, посты, активность
-ANKETA_DAYS = 3
-POST_NORM = 2
+ANKETA_DAYS = 14              # временно 14, пока ждём Neon; потом поменяешь на 5
+POST_NORM = 1
 NEW_DAYS = 7                  # «нью» — до N дней в беседе
-MSG_NORM_WEEK = 100           # норма сообщений в неделю
+MSG_NORM_WEEK = 150           # норма сообщений в неделю
 POST_MIN_LEN = 0              # минимальная длина поста для «+пост» (0 — без ограничений)
 
 # Неактив и рест

@@ -714,13 +714,17 @@ async def ping_admins(chat_id: int, text: str, exclude=()):
 
 async def summon(chat_id: int, text: str, exclude=()):
     cur.execute("SELECT user_id FROM users WHERE chat_id=%s AND left_chat=0", (chat_id,))
-    ids = sorted({r[0] for r in cur.fetchall()} - {bot.id} - set(exclude))
+    ids = {r[0] for r in cur.fetchall()}
+    admins = await admin_ids(chat_id)
+    if admins:
+        ids |= admins
+    ids = sorted(ids - {bot.id} - set(exclude))
     hidden = lambda b: "".join(f'<a href="tg://user?id={i}">\u200b</a>' for i in b)
-    batches = [ids[i : i + 30] for i in range(0, len(ids), 30)] or [[]]
+    batches = [ids[i : i + 5] for i in range(0, len(ids), 5)] or [[]]
     for n, b in enumerate(batches):
         await bot.send_message(chat_id, (text if n == 0 else "🦇") + hidden(b))
         if n < len(batches) - 1:
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(1.0)
 
 
 async def tg_set_tag(chat_id: int, uid: int, tag: str):

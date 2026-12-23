@@ -1,3 +1,8 @@
+from aiogram import Dispatcher, types
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+
+
 import asyncio
 from aiogram import Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage

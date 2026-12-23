@@ -70,11 +70,15 @@ async def cmd_game(m: types.Message, cmd: CommandObject = None):
 # ---------- Статьи / факты / цитаты / гороскоп / погода / анекдоты ----------
 def fmt_article(code: str, num: str, title: str) -> str:
     return f"Ст. {num} {ARTICLE_CODES[code]} — {esc(title)}"
-
+    
 
 @router.message(Command("article", "статья", "моя_статья"))
-async def cmd_article(m: types.Message, cmd: CommandObject):
-    q = (cmd.args or "").strip().lower()
+@router.message(F.text.regexp(r"(?i)^\s*(?:(?:логос|лог)[\s,:;]+)?моя\s+статья(?![а-яёa-z0-9_])"))
+async def cmd_article(m: types.Message, cmd: CommandObject = None):
+    if cmd is not None:
+        q = (cmd.args or "").strip().lower()
+    else:
+        q = re.sub(r"(?i)^\s*(?:(?:логос|лог)[\s,:;]+)?моя\s+статья\s*", "", m.text or "").strip().lower()
     if not q:
         code, num, title = random.choice(ARTICLES)
         return await m.reply(f"🦇 Приговор: {fmt_article(code, num, title)}. {random.choice(ARTICLE_QUIPS)}")

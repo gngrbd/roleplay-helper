@@ -126,6 +126,7 @@ async def profile(m: types.Message, cmd: CommandObject = None):
     else:
         import re
         args = re.sub(r"(?i)^\s*(?:(?:логос|лог)\s+)?кто\s+(?:я|ты)\s*", "", m.text or "")
+    rt = m.reply_to_message
     if rt and rt.from_user and rt.from_user.is_bot and not args.strip():
         return await m.reply("Я не веду досье на ботов.")
     tid, _, _ = pick_target(m, args, True)
